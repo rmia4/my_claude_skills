@@ -89,8 +89,10 @@ discussions/20261026-1030_주제/
 
 ## 호출 실패
 
-- 호출 한 번의 제한 시간은 600초다.
-- 시간 초과, 실행 오류(종료 코드 ≠ 0), 빈 응답은 호출 실패다. 최대 2번 다시 시도한다.
+- 무응답: stdout 출력이 90초 동안 없으면 끊는다(로그인 대기 같은 멈춤). Claude는 끝날 때까지 출력 사이 간격에 건다(stream-json이라 생성 중에도 이벤트가 나온다). Codex는 생성 중에 출력이 없어(추론·답변이 끝날 때 한 번에 나온다) 첫 출력이 올 때까지만 건다.
+- 전체 상한: 호출 한 번은 30분을 넘으면 끊는다.
+- 끊을 때는 프로세스 트리째 끝낸다. Windows에서 `p.kill()`은 `codex.cmd`를 띄운 cmd.exe만 끝내고, Codex 본체는 끝날 때까지 남아 있었다(2026-11-16 확인).
+- 무응답, 실행 오류(종료 코드 ≠ 0), 빈 응답은 호출 실패다. 최대 2번 다시 시도한다. 전체 상한 초과는 다시 불러도 같으므로 재시도하지 않고 바로 멈춘다.
 - 다시 시도하기 전에 10초, 30초를 기다린다(모델 용량 부족 같은 일시 오류). dry-run에서는 기다리지 않는다.
 - 실패 메시지는 stderr에서 `ERROR`로 시작하는 줄(없으면 마지막 3줄)만 보인다. 재시도를 다 쓰고 멈추면 마지막 시도의 stderr 전체를 `raw/<tag>_<who>.stderr.txt`에 저장한다.
 - 재시도를 다 쓰고도 실패하면 `status: halted`로 멈추고 `halt_reason`에 사유를 남긴다.
@@ -98,7 +100,7 @@ discussions/20261026-1030_주제/
 ## 토큰 사용량 기록
 
 - 기본은 끈다. spec에 `"usage": true`를 줄 때만 아래처럼 기록하고 상태 출력에 보인다. 사용자가 토큰 사용량을 알려 달라고 할 때만 넣는다.
-- Claude는 `--output-format json`으로 불러 `result`를 본문으로, `usage`·`modelUsage`·`total_cost_usd`를 사용량으로 읽는다. JSON을 읽을 수 없으면 stdout 전체를 본문으로 쓰고 사용량은 비운다. `is_error`면 `result`를 오류 메시지로 쓴다.
+- Claude는 `--output-format stream-json --verbose --include-partial-messages`로 불러 마지막 `result` 이벤트의 `result`를 본문으로, `usage`·`modelUsage`·`total_cost_usd`를 사용량으로 읽는다. `result` 이벤트가 없으면 빈 응답으로 본다. `is_error`면 `result`를 오류 메시지로 쓴다.
 - Codex는 `--json`으로 불러 stdout JSONL의 `turn.completed` usage를 더한다. 본문은 지금처럼 `--output-last-message` 파일에서 읽는다.
 - 응답을 받은 시도마다 `raw/usage.jsonl`에 한 줄을 쓴다: `{tag, who, attempt, model, input, cache_read, cache_write, output, thinking, cost_usd, ms}`.
   - `input`은 캐시 읽기·쓰기를 포함한 전체 입력이다. Claude는 `input_tokens + cache_read + cache_creation`, Codex는 `input_tokens`(캐시 읽기 포함)다.

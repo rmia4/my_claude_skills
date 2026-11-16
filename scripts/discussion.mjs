@@ -32,13 +32,13 @@ spec.json 예 (mode는 필수: "auto", "manual", "compare", "codex" 또는 "fres
   node discussion.mjs next 20261026-103000_주제
   node discussion.mjs start --spec spec.json --dry-run --scenario stall   # CLI 없이 규칙 시험
 */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 // ── CLI 실행 설정 (설치된 버전에 맞게 조정) ────────────────────────────
-const CLAUDE_CMD = ["claude", "-p", "--output-format", "json"];   // 프롬프트는 stdin으로 전달. json이라야 usage가 나온다
+const CLAUDE_CMD = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];   // 프롬프트는 stdin으로 전달. 생성 중에도 이벤트가 나와 무응답을 가릴 수 있고, 마지막 result 이벤트에 usage가 있다
 const CODEX_CMD = ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--json"];   // --json: stdout JSONL에 usage
 // Codex의 고정 문맥을 줄인다: 토의에 쓰지 않는 기능을 끈다. 안전 규칙(developer_instructions)·AGENTS.md·권한 안내·훅은 남는다
 const CODEX_LEAN = ["apps", "plugins", "multi_agent", "image_generation", "browser_use", "computer_use", "goals", "tool_suggest"]
@@ -47,7 +47,8 @@ const CODEX_LEAN = ["apps", "plugins", "multi_agent", "image_generation", "brows
 const CODEX_LEAN_ERROR = /Unknown feature flag|unexpected argument '--disable'/;
 // 참가 Claude의 하네스 문맥을 줄인다: 사용자 MCP·스킬·user/local 설정(훅·CLAUDE.md 등)을 싣지 않는다
 const CLAUDE_LEAN = ["--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "project"];
-const TIMEOUT_SEC = 600;
+const IDLE_SEC = 90;   // 이 시간 동안 stdout 출력이 없으면 끊는다(로그인 대기 같은 멈춤). 재시도한다
+const LIMIT_SEC = 1800;   // 호출 하나의 전체 상한. 넘으면 재시도하지 않는다
 let WORKDIR = null;   // --workdir 지정 시 두 AI가 이 폴더의 파일을 읽기 전용으로 참조
 let RUN_DIR = null;   // 두 CLI의 작업 폴더: WORKDIR, 없으면 단계마다 만드는 빈 임시 폴더
 let MODEL = null;   // spec의 claude_model. null이면 --model을 넘기지 않아 CLI 기본 모델을 쓴다
@@ -110,7 +111,8 @@ function which(name) {
   return null;
 }
 
-function run(name, args, input, cwd) {
+function run(name, args, input, cwd, idleUntilEnd) {
+  // idleUntilEnd: 끝날 때까지 출력 사이 간격에 IDLE_SEC를 건다. 아니면 첫 출력이 올 때까지만 건다(생성 중 출력이 없는 Codex)
   return new Promise((resolve, reject) => {
     const exe = which(name) || name;
     const opts = { cwd: cwd || undefined, windowsHide: true };
@@ -119,22 +121,39 @@ function run(name, args, input, cwd) {
       ? spawn(`"${exe}" ${args.map((x) => `"${x}"`).join(" ")}`, { ...opts, shell: true })
       : spawn(exe, args, opts);
     // spawn의 timeout 옵션은 실행 실패(ENOENT) 때 타이머가 남아 프로세스가 끝나지 않으므로 직접 건다
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      p.kill();
-    }, TIMEOUT_SEC * 1000);
+    let timedOut = null;   // "idle" | "limit"
+    const stop = (why) => {
+      timedOut = why;
+      // Windows의 p.kill()은 cmd.exe만 끝내고 CLI 본체는 남아 끝날 때까지 기다리게 되므로 프로세스 트리째 끝낸다
+      if (process.platform !== "win32") p.kill();
+      else {
+        try {
+          execFileSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+        } catch { /* 이미 끝났으면 무시 */ }
+      }
+    };
+    const limit = setTimeout(() => stop("limit"), LIMIT_SEC * 1000);
+    let idle = setTimeout(() => stop("idle"), IDLE_SEC * 1000);
+    const clear = () => {
+      clearTimeout(limit);
+      clearTimeout(idle);
+    };
     const out = [], err = [];
-    p.stdout.on("data", (b) => out.push(b));
+    p.stdout.on("data", (b) => {
+      out.push(b);
+      clearTimeout(idle);
+      if (idleUntilEnd && !timedOut) idle = setTimeout(() => stop("idle"), IDLE_SEC * 1000);
+    });
     p.stderr.on("data", (b) => err.push(b));
     p.on("error", (e) => {
-      clearTimeout(timer);
+      clear();
       reject(e);
     });
     p.on("close", (code, signal) => {
-      clearTimeout(timer);
+      clear();
       const text = (bs) => Buffer.concat(bs).toString("utf8").replace(/\r\n?/g, "\n");
-      if (timedOut) reject(new Error(`시간 초과 (${TIMEOUT_SEC}초)`));
+      if (timedOut === "idle") reject(new Error(`응답 없음 (${IDLE_SEC}초 동안 출력 없음)`));
+      else if (timedOut) reject(Object.assign(new Error(`시간 초과 (${LIMIT_SEC / 60}분)`), { noRetry: true }));
       else if (code === null) reject(new Error(`강제 종료 (${signal})`));
       else resolve({ code, stdout: text(out), stderr: text(err) });
     });
@@ -158,17 +177,21 @@ async function callClaude(prompt) {
   const tools = (WORKDIR ? "Read,Glob,Grep," : "") + "WebSearch,WebFetch";
   const args = [...CLAUDE_CMD.slice(1), ...CLAUDE_LEAN, ...(MODEL ? ["--model", MODEL] : []),
     "--tools", tools, "--allowedTools", tools];
-  const r = await run(CLAUDE_CMD[0], args, prompt, RUN_DIR);
+  const r = await run(CLAUDE_CMD[0], args, prompt, RUN_DIR, true);
+  // stream-json의 마지막 result 이벤트가 json 출력과 같은 내용(result, is_error, usage 등)이다
   let j = null;
-  try {
-    j = JSON.parse(r.stdout);
-  } catch { /* JSON이 아니면 stdout 전체를 본문으로 쓴다 */ }
+  for (const line of r.stdout.split("\n")) {
+    try {
+      const ev = JSON.parse(line);
+      if (ev?.type === "result") j = ev;
+    } catch { /* JSON이 아닌 줄은 건너뛴다 */ }
+  }
   if (r.code !== 0 || j?.is_error) {
     const e = callError(r);
     if (isStr(j?.result) && j.result.trim()) e.message = j.result.trim();
     throw e;
   }
-  if (!isDict(j)) return { text: r.stdout.trim(), usage: null };
+  if (!isDict(j)) return { text: "", usage: null };   // result 이벤트가 없으면 빈 응답으로 재시도
   const u = j.usage ?? {};
   const [read, write] = [u.cache_read_input_tokens ?? 0, u.cache_creation_input_tokens ?? 0];
   return {
@@ -209,12 +232,12 @@ async function callCodex(prompt) {
   fs.writeFileSync(out, "");
   try {
     const args = () => [...CODEX_CMD.slice(1), ...(codexLean ? CODEX_LEAN : []), "--cd", RUN_DIR, "--output-last-message", out, "-"];
-    let r = await run(CODEX_CMD[0], args(), prompt, null);
+    let r = await run(CODEX_CMD[0], args(), prompt, null, false);
     // --disable 인자 오류일 때만 그 인자 없이 한 번 다시 부른다. 다른 실패는 ask의 재시도에 맡긴다
     if (r.code !== 0 && codexLean && CODEX_LEAN_ERROR.test(r.stderr)) {
       process.stderr.write(`  ! Codex가 --disable 인자를 받지 않아 빼고 다시 부릅니다: ${callError(r).message}\n`);
       codexLean = false;
-      r = await run(CODEX_CMD[0], args(), prompt, null);
+      r = await run(CODEX_CMD[0], args(), prompt, null, false);
     }
     if (r.code !== 0) throw callError(r);
     return { text: readText(out).trim(), usage: codexUsage(r.stdout) };
@@ -235,8 +258,9 @@ async function ask(who, prompt, fake = null) {
       const out = isStr(r) ? { text: r, usage: null } : r;
       if (!out.text.trim()) throw new Error("빈 응답");
       return { ...out, ms: Date.now() - t0 };
-    } catch (e) {   // 시간 초과·실행 오류·빈 응답은 재시도
+    } catch (e) {   // 무응답·실행 오류·빈 응답은 재시도. 전체 상한 초과는 다시 불러도 같으므로 멈춘다
       last = e;
+      if (e.noRetry) break;
       process.stderr.write(`  ! ${NAMES[who]} 호출 실패, 재시도: ${e.message}\n`);
     }
   }
