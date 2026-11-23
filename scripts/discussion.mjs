@@ -23,6 +23,7 @@ spec.json 예 (mode는 필수: "auto", "manual", "compare", "codex" 또는 "fres
    "max_rounds": 5, "clean_final": true}   (clean_final은 자동 모드 전용, 기본 true)
   비교 모드와 단독 모드(Codex, Claude)는 topic이 첫 질문이고 max_rounds를 쓰지 않는다
   선택: "claude_model" (참가 Claude 모델, 없으면 --model 없이 불러 CLI 기본 모델을 쓴다),
+        "codex_model" (참가 Codex 모델, 없으면 -m 없이 불러 Codex 설정의 기본 모델을 쓴다),
         "review_r1": "full" | "criteria" (자동 모드 전용, 시험용. criteria면 2라운드부터 검토자에게 자기 독립 답변 대신 판단 기준만 준다)
         "fixed_empty_dir": true (측정 실험용. workdir가 없을 때 단계마다 새 임시 폴더 대신 토의마다 같은 경로의 빈 폴더에서 두 CLI를 실행한다)
         "usage": true (호출마다 토큰 사용량을 raw/usage.jsonl에 기록하고 상태 출력에 합계를 보인다. 기본은 끈다)
@@ -52,6 +53,7 @@ const LIMIT_SEC = 1800;   // 호출 하나의 전체 상한. 넘으면 재시도
 let WORKDIR = null;   // --workdir 지정 시 두 AI가 이 폴더의 파일을 읽기 전용으로 참조
 let RUN_DIR = null;   // 두 CLI의 작업 폴더: WORKDIR, 없으면 단계마다 만드는 빈 임시 폴더
 let MODEL = null;   // spec의 claude_model. null이면 --model을 넘기지 않아 CLI 기본 모델을 쓴다
+let CODEX_MODEL = null;   // spec의 codex_model. null이면 -m을 넘기지 않아 Codex 설정의 기본 모델을 쓴다
 let codexLean = true;   // CODEX_LEAN이 거부되면 이 실행 동안 빼고 부른다
 const RETRIES = 2;
 const BACKOFF_SEC = [10, 30];   // 재시도마다 앞서 기다리는 초 (RETRIES만큼, 모델 용량 부족 같은 일시 오류 대비). dry-run에서는 기다리지 않는다
@@ -231,7 +233,7 @@ async function callCodex(prompt) {
   const out = path.join(os.tmpdir(), `discussion-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
   fs.writeFileSync(out, "");
   try {
-    const args = () => [...CODEX_CMD.slice(1), ...(codexLean ? CODEX_LEAN : []), "--cd", RUN_DIR, "--output-last-message", out, "-"];
+    const args = () => [...CODEX_CMD.slice(1), ...(codexLean ? CODEX_LEAN : []), ...(CODEX_MODEL ? ["-m", CODEX_MODEL] : []), "--cd", RUN_DIR, "--output-last-message", out, "-"];
     let r = await run(CODEX_CMD[0], args(), prompt, null, false);
     // --disable 인자 오류일 때만 그 인자 없이 한 번 다시 부른다. 다른 실패는 ask의 재시도에 맡긴다
     if (r.code !== 0 && codexLean && CODEX_LEAN_ERROR.test(r.stderr)) {
@@ -908,6 +910,7 @@ function printStatus(d, st) {
 async function runPending(d, st, show = true) {
   WORKDIR = st.workdir;
   MODEL = st.claude_model ?? null;   // 0.6.x 이전 state에는 없다
+  CODEX_MODEL = st.codex_model ?? null;
   // workdir가 없으면 빈 폴더에서 실행해 진행자 프로젝트의 CLAUDE.md·AGENTS.md가 실리지 않게 한다.
   // fixed_empty_dir(측정 실험용)면 토의마다 같은 경로를 단계마다 비운 채로 다시 만든다(첫 요청 접두부가 단계 사이에 같아지게)
   let tmp = null;
@@ -2400,7 +2403,9 @@ async function cmdStart(a) {
   if (!fs.existsSync(ignore)) fs.writeFileSync(ignore, "*\n");
   const name = path.basename(d);
   const claudeModel = spec.claude_model ?? null;
-  const meta = (mode === "codex" ? "" : `- 참가 Claude 모델: ${claudeModel ?? "CLI 기본값"}\n`) + (files.length ? `- 참조 파일: ${files.join(", ")}\n` : "")
+  const codexModel = spec.codex_model ?? null;
+  const meta = (mode === "codex" ? "" : `- 참가 Claude 모델: ${claudeModel ?? "CLI 기본값"}\n`)
+    + (mode === "fresh" ? "" : `- 참가 Codex 모델: ${codexModel ?? "CLI 기본값"}\n`) + (files.length ? `- 참조 파일: ${files.join(", ")}\n` : "")
     + (workdir ? `- 작업 폴더: ${workdir}\n` : "")
     + (fixedDir && !workdir ? "- 고정 빈 폴더: 사용 (측정 실험)\n" : "")
     + (usage ? "- 토큰 사용량 기록: 켬\n" : "")
@@ -2411,7 +2416,7 @@ async function cmdStart(a) {
     st = {
       id: name, mode: "manual", via, topic, background: spec.background ?? "",
       requirements: reqs.map((t, i) => ({ id: `Q${i + 1}`, text: t, round: 0 })),
-      context_files: files, context, workdir, claude_model: claudeModel,
+      context_files: files, context, workdir, claude_model: claudeModel, codex_model: codexModel,
       max_rounds: Math.max(3, Math.trunc(Number(spec.max_rounds ?? 6))),   // R1, R2 포함
       dry_run: a.dry_run, scenario: a.scenario,
       status: "running", pending_step: "r1", halt_reason: null,
@@ -2428,7 +2433,7 @@ async function cmdStart(a) {
     st = {
       id: name, mode, via, topic,
       background: spec.background ?? "", requirements: spec.requirements ?? [],
-      context_files: files, context, workdir, claude_model: claudeModel,
+      context_files: files, context, workdir, claude_model: claudeModel, codex_model: codexModel,
       dry_run: a.dry_run, scenario: a.scenario,
       status: "running", pending_step: "answer", halt_reason: null,
       turns: [{ n: 1, question: topic, answers: {}, analysis: null }],   // topic이 첫 질문이다
@@ -2441,7 +2446,7 @@ async function cmdStart(a) {
     st = {
       id: name, mode: "auto", via, topic,
       background: spec.background ?? "", requirements: spec.requirements ?? [],
-      context_files: files, context, workdir, claude_model: claudeModel,
+      context_files: files, context, workdir, claude_model: claudeModel, codex_model: codexModel,
       max_rounds: Math.max(2, Math.trunc(Number(spec.max_rounds ?? 5))),
       author, dry_run: a.dry_run, scenario: a.scenario,
       status: "running", pending_step: "r1", halt_reason: null,

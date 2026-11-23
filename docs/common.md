@@ -29,6 +29,7 @@
 - 도구: workdir가 있으면 `--tools "Read,Glob,Grep,WebSearch,WebFetch"`, 없으면 `--tools "WebSearch,WebFetch"`. `--allowedTools`에도 같은 목록을 준다.
 - 웹 검색: 두 AI 모두 늘 쓸 수 있다. Claude는 위 WebSearch·WebFetch, Codex는 기본으로 켜진 web_search다(`--disable` 목록에 넣지 않는다). header에 "최신 정보나 외부 사실 확인이 필요하면 웹 검색을 써도 되고, 웹에서 가져온 사실은 출처 URL을 밝힌다"를 두 AI에 같게 준다. workdir가 없으면 header에서 파일 읽기·생성과 명령 실행만 금지한다.
 - Codex는 사용자 설정을 그대로 쓴다(`--ignore-user-config`·`--ignore-rules`를 쓰지 않는다. config.toml의 developer_instructions 유지).
+- Codex 모델은 spec의 `codex_model`이다. 지정했으면 `-m <모델>`을 더하고, 없으면 넘기지 않아 `~/.codex/config.toml`의 `model`을 쓴다. state와 log.md 머리에 남긴다(지정하지 않았으면 "CLI 기본값". Claude 단독 모드에서는 적지 않는다).
 - Codex는 토의에 쓰지 않는 기능을 끄고 부른다: `--disable apps --disable plugins --disable multi_agent --disable image_generation --disable browser_use --disable computer_use --disable goals --disable tool_suggest`. 고정 문맥이 약 16.8k에서 12.8k로 준다. 안전 규칙(developer_instructions)·사용자 AGENTS.md·권한 안내·훅은 남는다.
   - 설치된 codex가 모르는 기능 이름이나 `--disable` 자체를 거부해 모델 실행 전에 인자 오류(`Unknown feature flag`, `unexpected argument '--disable'`)로 끝나면, 그 실행 동안은 `--disable` 없이 한 번 다시 부른다. 일반 실행 오류나 응답 실패는 이 경로를 타지 않고 [호출 실패](#호출-실패)의 재시도를 따른다.
 - workdir가 있을 때 두 AI의 header에 같은 파일 읽기 원칙을 준다: 코드를 수정하지 않는 토의임, 참조 자료로 충분하면 읽지 않음, 부족하면 확인할 사실을 정하고 위치를 찾은 뒤 필요한 줄 범위부터 읽음, 통째 읽기·재읽기 금지, 문맥이 부족하면 인접 범위를 더 확인(고정 상한 없음), 근거의 경로·줄 범위 명시, 파일 수정·생성 금지. 위치 찾기·줄 범위 읽기 방법만 참가자별로 다르다(Codex: `rg -n`, `Get-Content`와 `Select-Object -Skip/-First`. Claude: Grep으로 위치 확인 후 Read의 offset/limit).

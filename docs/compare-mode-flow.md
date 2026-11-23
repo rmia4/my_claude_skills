@@ -54,7 +54,7 @@
 ```json
 {
   "mode": "compare", "topic": "첫 질문", "background": "...", "requirements": ["..."],
-  "context_files": [], "workdir": null, "claude_model": null,
+  "context_files": [], "workdir": null, "claude_model": null, "codex_model": null,
   "status": "running", "pending_step": "answer", "halt_reason": null,
   "turns": [{"n": 1, "question": "...", "answers": {"claude": "...", "codex": "..."}, "analysis": "..."}]
 }

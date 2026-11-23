@@ -22,7 +22,7 @@ description: 한 AI가 초안을 쓰고 다른 AI가 검토하는 순차 토의�
 공통 규칙의 "시작 준비"를 따른다. 시작 승인을 받을 때 첫 초안 작성자는 토의마다 번갈아 정해진다고 알린다.
 
 - spec 필드: `mode`(항상 `"auto"`), `name`(폴더 이름, 10자 이내), `topic`, `background`, `requirements`(목록), `context`(참조 파일 목록), `workdir`(읽기 전용 폴더 또는 null), `max_rounds`(기본 5), `clean_final`(합의 뒤 토의 경과 표현을 뺀 정리본을 만들지, 기본 true. 표현 정리가 필요 없으면 false로 호출 하나를 줄인다).
-- 선택 옵션: `claude_model`, `review_r1`, `fixed_empty_dir`, `usage`.
+- 선택 옵션: `claude_model`, `codex_model`, `review_r1`, `fixed_empty_dir`, `usage`.
 
 ## 1. 진행
 

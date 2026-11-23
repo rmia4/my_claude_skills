@@ -154,7 +154,7 @@
   "id": "20261026-1030_주제", "mode": "manual",
   "topic": "...", "background": "...",
   "requirements": [{"id": "Q1", "text": "예산 월 10만 원 이하", "round": 0}],
-  "context_files": [], "workdir": null, "claude_model": null, "max_rounds": 6,
+  "context_files": [], "workdir": null, "claude_model": null, "codex_model": null, "max_rounds": 6,
   "phase": "discussion", "round": 3,
   "items": {
     "I1": {

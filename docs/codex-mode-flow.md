@@ -35,7 +35,7 @@
 
 - 비교 모드의 단계(`answer`)·명령(`ask`, `next`, `end`, `show`)·state 구조를 그대로 쓰고, 참가자를 Codex 하나로 줄인다. 프롬프트도 비교 모드와 같다("아래 질문에 답하라", 후속 차례에는 이전 질문과 자기 이전 답).
 - `start`는 PATH에서 `codex`만 확인한다. `claude`가 없어도 시작한다.
-- `analysis`는 거부한다(비교할 답이 없다). `claude_model`은 쓰지 않으며 log.md 머리에 참가 Claude 모델을 적지 않는다.
+- `analysis`는 거부한다(비교할 답이 없다). `claude_model`은 쓰지 않으며 log.md 머리에 참가 Claude 모델을 적지 않는다. 모델은 `codex_model`로 지정할 수 있다.
 - state는 비교 모드와 같고 `mode`만 `"codex"`다. `turns[].answers`에는 `codex`만 있다.
 
 ## 파일
