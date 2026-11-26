@@ -56,6 +56,7 @@ claude plugin install ai-discussion@my-claude-skills
 | Claude 모델 | CLI 기본 모델. 참가 Claude는 user 설정을 읽지 않으므로 `/model`이나 `~/.claude/settings.json`의 `model`은 따르지 않습니다. 다른 모델을 쓰려면 토의를 시작할 때 모델을 말합니다(spec의 `claude_model`) |
 | Codex 로그인 | `codex login` |
 | Codex 모델 | `~/.codex/config.toml`의 `model`. 다른 모델을 쓰려면 토의를 시작할 때 모델을 말합니다(spec의 `codex_model`) |
+| 노력 수준 | 각 CLI 기본값. 낮추거나 높이려면 토의를 시작할 때 말합니다(spec의 `claude_effort`, `codex_effort`) |
 
 설치를 확인하려면 터미널에서 `claude --version`과 `codex --version`을 실행해 봅니다.
 

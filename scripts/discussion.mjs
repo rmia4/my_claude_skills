@@ -24,6 +24,9 @@ spec.json 예 (mode는 필수: "auto", "manual", "compare", "codex" 또는 "fres
   비교 모드와 단독 모드(Codex, Claude)는 topic이 첫 질문이고 max_rounds를 쓰지 않는다
   선택: "claude_model" (참가 Claude 모델, 없으면 --model 없이 불러 CLI 기본 모델을 쓴다),
         "codex_model" (참가 Codex 모델, 없으면 -m 없이 불러 Codex 설정의 기본 모델을 쓴다),
+        "claude_effort" (참가 Claude 노력 수준 low|medium|high|xhigh|max, 없으면 --effort를 넘기지 않는다),
+        "codex_effort" (참가 Codex 추론 노력 minimal|low|medium|high|xhigh, 없으면 Codex 설정 값을 쓴다),
+        "first_author": "claude" | "codex" (자동 모드 전용, 시험용. 없으면 직전 자동 모드 토의와 번갈아 정한다),
         "review_r1": "full" | "criteria" (자동 모드 전용, 시험용. criteria면 2라운드부터 검토자에게 자기 독립 답변 대신 판단 기준만 준다)
         "fixed_empty_dir": true (측정 실험용. workdir가 없을 때 단계마다 새 임시 폴더 대신 토의마다 같은 경로의 빈 폴더에서 두 CLI를 실행한다)
         "usage": true (호출마다 토큰 사용량을 raw/usage.jsonl에 기록하고 상태 출력에 합계를 보인다. 기본은 끈다)
@@ -54,6 +57,10 @@ let WORKDIR = null;   // --workdir 지정 시 두 AI가 이 폴더의 파일을 
 let RUN_DIR = null;   // 두 CLI의 작업 폴더: WORKDIR, 없으면 단계마다 만드는 빈 임시 폴더
 let MODEL = null;   // spec의 claude_model. null이면 --model을 넘기지 않아 CLI 기본 모델을 쓴다
 let CODEX_MODEL = null;   // spec의 codex_model. null이면 -m을 넘기지 않아 Codex 설정의 기본 모델을 쓴다
+let EFFORT = null;   // spec의 claude_effort. null이면 --effort를 넘기지 않는다
+let CODEX_EFFORT = null;   // spec의 codex_effort. null이면 Codex 설정의 model_reasoning_effort를 쓴다
+const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const CODEX_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
 let codexLean = true;   // CODEX_LEAN이 거부되면 이 실행 동안 빼고 부른다
 const RETRIES = 2;
 const BACKOFF_SEC = [10, 30];   // 재시도마다 앞서 기다리는 초 (RETRIES만큼, 모델 용량 부족 같은 일시 오류 대비). dry-run에서는 기다리지 않는다
@@ -178,7 +185,7 @@ async function callClaude(prompt) {
   // 웹 검색은 늘 켠다(Codex는 기본으로 web_search가 있다). workdir가 있으면 읽기 도구를 더한다
   const tools = (WORKDIR ? "Read,Glob,Grep," : "") + "WebSearch,WebFetch";
   const args = [...CLAUDE_CMD.slice(1), ...CLAUDE_LEAN, ...(MODEL ? ["--model", MODEL] : []),
-    "--tools", tools, "--allowedTools", tools];
+    ...(EFFORT ? ["--effort", EFFORT] : []), "--tools", tools, "--allowedTools", tools];
   const r = await run(CLAUDE_CMD[0], args, prompt, RUN_DIR, true);
   // stream-json의 마지막 result 이벤트가 json 출력과 같은 내용(result, is_error, usage 등)이다
   let j = null;
@@ -194,15 +201,28 @@ async function callClaude(prompt) {
     throw e;
   }
   if (!isDict(j)) return { text: "", usage: null };   // result 이벤트가 없으면 빈 응답으로 재시도
-  const u = j.usage ?? {};
-  const [read, write] = [u.cache_read_input_tokens ?? 0, u.cache_creation_input_tokens ?? 0];
+  return { text: isStr(j.result) ? j.result.trim() : "", usage: claudeUsage(j) };
+}
+
+function claudeUsage(j) {
+  // modelUsage를 모델별로 더한다. result의 usage에는 WebFetch 요약 같은 보조 모델 호출이 빠진다
+  const mu = Object.values(j.modelUsage ?? {}).filter(isDict);
+  if (!mu.length) {   // modelUsage가 없으면 usage로 대신한다
+    const u = j.usage ?? {};
+    const [read, write] = [u.cache_read_input_tokens ?? 0, u.cache_creation_input_tokens ?? 0];
+    return {
+      model: null, input: (u.input_tokens ?? 0) + read + write, cache_read: read, cache_write: write,
+      cache_write_1h: u.cache_creation?.ephemeral_1h_input_tokens ?? null,
+      output: u.output_tokens ?? 0, thinking: u.output_tokens_details?.thinking_tokens ?? null,
+      web_search: u.server_tool_use?.web_search_requests ?? null, cost_usd: j.total_cost_usd ?? null,
+    };
+  }
+  const sum = (k) => mu.reduce((a, m) => a + (m[k] ?? 0), 0);
+  const [read, write] = [sum("cacheReadInputTokens"), sum("cacheCreationInputTokens")];
   return {
-    text: isStr(j.result) ? j.result.trim() : "",
-    usage: {
-      model: Object.keys(j.modelUsage ?? {}).join(",") || null,
-      input: (u.input_tokens ?? 0) + read + write, cache_read: read, cache_write: write,
-      output: u.output_tokens ?? 0, thinking: u.output_tokens_details?.thinking_tokens ?? null, cost_usd: j.total_cost_usd ?? null,
-    },
+    model: Object.keys(j.modelUsage).join(","), input: sum("inputTokens") + read + write, cache_read: read, cache_write: write,
+    cache_write_1h: sum("cacheCreationEphemeral1hInputTokens"), output: sum("outputTokens"), thinking: sum("thinkingTokens"),
+    web_search: sum("webSearchRequests"), cost_usd: j.total_cost_usd ?? sum("costUSD"),
   };
 }
 
@@ -233,7 +253,8 @@ async function callCodex(prompt) {
   const out = path.join(os.tmpdir(), `discussion-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
   fs.writeFileSync(out, "");
   try {
-    const args = () => [...CODEX_CMD.slice(1), ...(codexLean ? CODEX_LEAN : []), ...(CODEX_MODEL ? ["-m", CODEX_MODEL] : []), "--cd", RUN_DIR, "--output-last-message", out, "-"];
+    const args = () => [...CODEX_CMD.slice(1), ...(codexLean ? CODEX_LEAN : []), ...(CODEX_MODEL ? ["-m", CODEX_MODEL] : []),
+      ...(CODEX_EFFORT ? ["-c", `model_reasoning_effort=${CODEX_EFFORT}`] : []), "--cd", RUN_DIR, "--output-last-message", out, "-"];
     let r = await run(CODEX_CMD[0], args(), prompt, null, false);
     // --disable 인자 오류일 때만 그 인자 없이 한 번 다시 부른다. 다른 실패는 ask의 재시도에 맡긴다
     if (r.code !== 0 && codexLean && CODEX_LEAN_ERROR.test(r.stderr)) {
@@ -387,7 +408,7 @@ async function callStep(st, d, who, tag, prompt, needsJson, validate, lenient = 
     writeText(f, r.text);
     RAW_WRITTEN.push(posix(f));   // 진행자가 그대로 링크를 걸 수 있는 경로
     if (st.usage) {   // spec의 usage가 true일 때만 기록한다
-      const u = { tag, who, attempt, model: null, input: null, cache_read: null, cache_write: null, output: null, thinking: null, cost_usd: null, ...r.usage, ms: r.ms };
+      const u = { tag, who, attempt, model: null, input: null, cache_read: null, cache_write: null, cache_write_1h: null, output: null, thinking: null, web_search: null, cost_usd: null, ...r.usage, ms: r.ms };
       fs.appendFileSync(path.join(d, "raw", USAGE_FILE), JSON.stringify(u) + "\n", "utf8");
     }
     return r.text;
@@ -911,6 +932,8 @@ async function runPending(d, st, show = true) {
   WORKDIR = st.workdir;
   MODEL = st.claude_model ?? null;   // 0.6.x 이전 state에는 없다
   CODEX_MODEL = st.codex_model ?? null;
+  EFFORT = st.claude_effort ?? null;
+  CODEX_EFFORT = st.codex_effort ?? null;
   // workdir가 없으면 빈 폴더에서 실행해 진행자 프로젝트의 CLAUDE.md·AGENTS.md가 실리지 않게 한다.
   // fixed_empty_dir(측정 실험용)면 토의마다 같은 경로를 단계마다 비운 채로 다시 만든다(첫 요청 접두부가 단계 사이에 같아지게)
   let tmp = null;
@@ -2377,6 +2400,12 @@ async function cmdStart(a) {
   if (typeof fixedDir !== "boolean") die("spec의 fixed_empty_dir은 true 또는 false여야 합니다");
   const usage = spec.usage ?? false;
   if (typeof usage !== "boolean") die("spec의 usage는 true 또는 false여야 합니다");
+  const claudeEffort = spec.claude_effort ?? null;
+  if (claudeEffort !== null && !CLAUDE_EFFORTS.includes(claudeEffort)) die(`spec의 claude_effort는 ${CLAUDE_EFFORTS.join(", ")} 중 하나여야 합니다`);
+  const codexEffort = spec.codex_effort ?? null;
+  if (codexEffort !== null && !CODEX_EFFORTS.includes(codexEffort)) die(`spec의 codex_effort는 ${CODEX_EFFORTS.join(", ")} 중 하나여야 합니다`);
+  const firstAuthor = spec.first_author ?? null;
+  if (firstAuthor !== null && !has(OTHER, firstAuthor)) die(`spec의 first_author는 "claude" 또는 "codex"여야 합니다`);
   const files = spec.context ?? [];
   const context = files.map((f) => `--- ${f} ---\n${readText(f)}`).join("\n\n");
   let workdir = spec.workdir ?? null;
@@ -2385,7 +2414,7 @@ async function cmdStart(a) {
     if (!fs.existsSync(workdir) || !fs.statSync(workdir).isDirectory()) die(`폴더가 없습니다: ${workdir}`);
   }
 
-  const author = mode === "auto" ? nextAuthor() : null;
+  const author = mode === "auto" ? (firstAuthor ?? nextAuthor()) : null;
   // 토의 이름은 짧게: spec의 name(없으면 주제 앞 10자)
   const slug = [...(spec.name || topic).trim().replace(/[^\p{L}\p{N}_]+/gu, "_")].slice(0, 10).join("").replace(/^_+|_+$/g, "");
   const now = new Date();
@@ -2405,7 +2434,9 @@ async function cmdStart(a) {
   const claudeModel = spec.claude_model ?? null;
   const codexModel = spec.codex_model ?? null;
   const meta = (mode === "codex" ? "" : `- 참가 Claude 모델: ${claudeModel ?? "CLI 기본값"}\n`)
-    + (mode === "fresh" ? "" : `- 참가 Codex 모델: ${codexModel ?? "CLI 기본값"}\n`) + (files.length ? `- 참조 파일: ${files.join(", ")}\n` : "")
+    + (mode !== "codex" && claudeEffort ? `- 참가 Claude 노력: ${claudeEffort}\n` : "")
+    + (mode === "fresh" ? "" : `- 참가 Codex 모델: ${codexModel ?? "CLI 기본값"}\n`)
+    + (mode !== "fresh" && codexEffort ? `- 참가 Codex 노력: ${codexEffort}\n` : "") + (files.length ? `- 참조 파일: ${files.join(", ")}\n` : "")
     + (workdir ? `- 작업 폴더: ${workdir}\n` : "")
     + (fixedDir && !workdir ? "- 고정 빈 폴더: 사용 (측정 실험)\n" : "")
     + (usage ? "- 토큰 사용량 기록: 켬\n" : "")
@@ -2417,6 +2448,7 @@ async function cmdStart(a) {
       id: name, mode: "manual", via, topic, background: spec.background ?? "",
       requirements: reqs.map((t, i) => ({ id: `Q${i + 1}`, text: t, round: 0 })),
       context_files: files, context, workdir, claude_model: claudeModel, codex_model: codexModel,
+      claude_effort: claudeEffort, codex_effort: codexEffort,
       max_rounds: Math.max(3, Math.trunc(Number(spec.max_rounds ?? 6))),   // R1, R2 포함
       dry_run: a.dry_run, scenario: a.scenario,
       status: "running", pending_step: "r1", halt_reason: null,
@@ -2434,6 +2466,7 @@ async function cmdStart(a) {
       id: name, mode, via, topic,
       background: spec.background ?? "", requirements: spec.requirements ?? [],
       context_files: files, context, workdir, claude_model: claudeModel, codex_model: codexModel,
+      claude_effort: claudeEffort, codex_effort: codexEffort,
       dry_run: a.dry_run, scenario: a.scenario,
       status: "running", pending_step: "answer", halt_reason: null,
       turns: [{ n: 1, question: topic, answers: {}, analysis: null }],   // topic이 첫 질문이다
@@ -2447,6 +2480,7 @@ async function cmdStart(a) {
       id: name, mode: "auto", via, topic,
       background: spec.background ?? "", requirements: spec.requirements ?? [],
       context_files: files, context, workdir, claude_model: claudeModel, codex_model: codexModel,
+      claude_effort: claudeEffort, codex_effort: codexEffort,
       max_rounds: Math.max(2, Math.trunc(Number(spec.max_rounds ?? 5))),
       author, dry_run: a.dry_run, scenario: a.scenario,
       status: "running", pending_step: "r1", halt_reason: null,

@@ -24,7 +24,7 @@ description: claude CLI를 부르지 않고 사용자가 낸 질문·지시를 C
 공통 규칙의 "시작 준비"를 따른다.
 
 - spec 필드: `mode`(항상 `"codex"`), `name`(폴더 이름, 10자 이내), `topic`(첫 질문), `background`, `requirements`(목록), `context`(Codex에게 넘길 참조 파일 목록), `workdir`(Codex가 읽기 전용으로 볼 폴더 또는 null).
-- 선택 옵션: `codex_model`, `usage`.
+- 선택 옵션: `codex_model`, `codex_effort`, `usage`.
 
 ## 1. 답변 뒤
 

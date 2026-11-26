@@ -30,7 +30,7 @@ description: Claude와 Codex가 한 주제를 쟁점별로 공방하고, 각 쟁
 공통 규칙의 "시작 준비"를 따른다.
 
 - spec 필드: `mode`(항상 `"manual"`), `name`(폴더 이름, 10자 이내), `topic`, `background`, `requirements`(목록), `context`(두 AI에게 넘길 참조 파일 목록), `workdir`(두 AI가 읽기 전용으로 볼 폴더 또는 null), `max_rounds`(기본 6).
-- 선택 옵션: `claude_model`, `codex_model`, `fixed_empty_dir`, `usage`.
+- 선택 옵션: `claude_model`, `codex_model`, `claude_effort`, `codex_effort`, `fixed_empty_dir`, `usage`.
 
 ## 1. R1 뒤: 쟁점표 초안 → [사용자: 논의 범위 승인]
 

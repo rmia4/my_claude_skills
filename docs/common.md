@@ -30,6 +30,7 @@
 - 웹 검색: 두 AI 모두 늘 쓸 수 있다. Claude는 위 WebSearch·WebFetch, Codex는 기본으로 켜진 web_search다(`--disable` 목록에 넣지 않는다). header에 "최신 정보나 외부 사실 확인이 필요하면 웹 검색을 써도 되고, 웹에서 가져온 사실은 출처 URL을 밝힌다"를 두 AI에 같게 준다. workdir가 없으면 header에서 파일 읽기·생성과 명령 실행만 금지한다.
 - Codex는 사용자 설정을 그대로 쓴다(`--ignore-user-config`·`--ignore-rules`를 쓰지 않는다. config.toml의 developer_instructions 유지).
 - Codex 모델은 spec의 `codex_model`이다. 지정했으면 `-m <모델>`을 더하고, 없으면 넘기지 않아 `~/.codex/config.toml`의 `model`을 쓴다. state와 log.md 머리에 남긴다(지정하지 않았으면 "CLI 기본값". Claude 단독 모드에서는 적지 않는다).
+- 노력 수준은 spec의 `claude_effort`(`low`·`medium`·`high`·`xhigh`·`max`)와 `codex_effort`(`minimal`·`low`·`medium`·`high`·`xhigh`)다. 지정했으면 Claude는 `--effort <값>`, Codex는 `-c model_reasoning_effort=<값>`을 더하고, 없으면 넘기지 않아 CLI 기본값(Codex는 config.toml의 `model_reasoning_effort`)을 쓴다. 지정한 값만 state와 log.md 머리에 남긴다.
 - Codex는 토의에 쓰지 않는 기능을 끄고 부른다: `--disable apps --disable plugins --disable multi_agent --disable image_generation --disable browser_use --disable computer_use --disable goals --disable tool_suggest`. 고정 문맥이 약 16.8k에서 12.8k로 준다. 안전 규칙(developer_instructions)·사용자 AGENTS.md·권한 안내·훅은 남는다.
   - 설치된 codex가 모르는 기능 이름이나 `--disable` 자체를 거부해 모델 실행 전에 인자 오류(`Unknown feature flag`, `unexpected argument '--disable'`)로 끝나면, 그 실행 동안은 `--disable` 없이 한 번 다시 부른다. 일반 실행 오류나 응답 실패는 이 경로를 타지 않고 [호출 실패](#호출-실패)의 재시도를 따른다.
 - workdir가 있을 때 두 AI의 header에 같은 파일 읽기 원칙을 준다: 코드를 수정하지 않는 토의임, 참조 자료로 충분하면 읽지 않음, 부족하면 확인할 사실을 정하고 위치를 찾은 뒤 필요한 줄 범위부터 읽음, 통째 읽기·재읽기 금지, 문맥이 부족하면 인접 범위를 더 확인(고정 상한 없음), 근거의 경로·줄 범위 명시, 파일 수정·생성 금지. 위치 찾기·줄 범위 읽기 방법만 참가자별로 다르다(Codex: `rg -n`, `Get-Content`와 `Select-Object -Skip/-First`. Claude: Grep으로 위치 확인 후 Read의 offset/limit).
@@ -103,9 +104,11 @@ discussions/20261026-1030_주제/
 - 기본은 끈다. spec에 `"usage": true`를 줄 때만 아래처럼 기록하고 상태 출력에 보인다. 사용자가 토큰 사용량을 알려 달라고 할 때만 넣는다.
 - Claude는 `--output-format stream-json --verbose --include-partial-messages`로 불러 마지막 `result` 이벤트의 `result`를 본문으로, `usage`·`modelUsage`·`total_cost_usd`를 사용량으로 읽는다. `result` 이벤트가 없으면 빈 응답으로 본다. `is_error`면 `result`를 오류 메시지로 쓴다.
 - Codex는 `--json`으로 불러 stdout JSONL의 `turn.completed` usage를 더한다. 본문은 지금처럼 `--output-last-message` 파일에서 읽는다.
-- 응답을 받은 시도마다 `raw/usage.jsonl`에 한 줄을 쓴다: `{tag, who, attempt, model, input, cache_read, cache_write, output, thinking, cost_usd, ms}`.
-  - `input`은 캐시 읽기·쓰기를 포함한 전체 입력이다. Claude는 `input_tokens + cache_read + cache_creation`, Codex는 `input_tokens`(캐시 읽기 포함)다.
-  - `thinking`은 `output`에 포함된 생각 토큰이다(Claude `output_tokens_details.thinking_tokens`, Codex `reasoning_output_tokens`).
+- 응답을 받은 시도마다 `raw/usage.jsonl`에 한 줄을 쓴다: `{tag, who, attempt, model, input, cache_read, cache_write, cache_write_1h, output, thinking, web_search, cost_usd, ms}`.
+  - Claude는 `modelUsage`를 모델별로 더한다. `result`의 `usage`에는 WebFetch 요약 같은 보조 모델 호출이 빠지기 때문이다. `modelUsage`가 없을 때만 `usage`를 쓴다.
+  - `input`은 캐시 읽기·쓰기를 포함한 전체 입력이다. Claude는 `inputTokens + cacheReadInputTokens + cacheCreationInputTokens`, Codex는 `input_tokens`(캐시 읽기 포함)다.
+  - `cache_write_1h`는 캐시 쓰기 중 1시간 캐시분(Claude `cacheCreationEphemeral1hInputTokens`), `web_search`는 웹 검색 횟수(Claude `webSearchRequests`)다. Codex는 null이다.
+  - `thinking`은 `output`에 포함된 생각 토큰이다(Claude `thinkingTokens`, Codex `reasoning_output_tokens`).
   - Codex의 `model`과 `cost_usd`는 출력에 없어 null이다. Claude의 `cost_usd`는 API 정가 기준이라 구독 한도와 같지 않다.
   - dry-run은 사용량 필드를 null로 쓴다.
 - 상태 출력(`show`, `next`, `run`)에 지금까지의 양측 합계(호출 수, 입력, 캐시 읽기, 출력)를 한 줄로 보인다.
