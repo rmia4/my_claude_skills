@@ -28,7 +28,6 @@ spec.json 예 (mode는 필수: "auto", "manual", "compare", "codex" 또는 "fres
         "codex_effort" (참가 Codex 추론 노력 minimal|low|medium|high|xhigh, 없으면 Codex 설정 값을 쓴다),
         "first_author": "claude" | "codex" (자동 모드 전용, 시험용. 없으면 직전 자동 모드 토의와 번갈아 정한다),
         "review_r1": "full" | "criteria" (자동 모드 전용, 시험용. criteria면 2라운드부터 검토자에게 자기 독립 답변 대신 판단 기준만 준다)
-        "prompt_variant": "p0" | "p1" (자동 모드 전용, 시험용. p1이면 새 지적에 심각도(blocking/minor)를 받고, 지적을 사용자 결정으로 넘기는 defer를 허용한다. 기본 p0)
         "fixed_empty_dir": true (측정 실험용. workdir가 없을 때 단계마다 새 임시 폴더 대신 토의마다 같은 경로의 빈 폴더에서 두 CLI를 실행한다)
         "usage": true (호출마다 토큰 사용량을 raw/usage.jsonl에 기록하고 상태 출력에 합계를 보인다. 기본은 끈다)
 
@@ -457,47 +456,20 @@ async function callStep(st, d, who, tag, prompt, needsJson, validate, lenient = 
 
 // ── 자동 모드 (docs/auto-mode-flow.md) ──────────────────────────────
 const STEP_KO = { r1: "R1 독립 답변", draft: "통합 초안", review: "검토", revise: "수정", clean: "정리본" };
-const HOW_KO = { applied: "반영", modified: "고쳐 반영", withdrawn: "철회", user: "사용자 결정으로 넘김" };
+const HOW_KO = { applied: "반영", modified: "고쳐 반영", withdrawn: "철회" };
 
-// prompt_variant p1 전용 규칙: 새 지적의 심각도, 사용자 결정으로 넘기기(defer)
-const SEVERITY_RULE = "새 지적마다 severity를 적어라. blocking: 고치지 않으면 결론이 틀리거나 요구사항을 채우지 못하는 문제. "
-  + "minor: 결론과 요구사항 충족에는 영향이 없는 개선(표현, 부가 설명, 요구 밖 보강). "
-  + "minor도 응답과 확인은 똑같이 거치지만, 토의가 끝날 때 minor만 남으면 결과는 '조건부 합의'가 된다.\n";
-const DEFER_RULE = "정책·선호·범위처럼 사실이나 코드, 요구사항으로 가릴 수 없어 사용자가 정해야 하는 지적은 "
-  + "defer로 사용자 결정에 넘기자고 제안할 수 있다. defer에는 grounds(왜 사용자가 정해야 하는지), options(선택지 2개 이상), "
-  + "recommend(너의 권고)를 적는다. 상대가 agree_defer(상대의 권고 포함)로 동의하면 그 지적은 합의 판정에서 빠지고 "
-  + "결과에 '사용자 결정 사항'으로 남는다. 상대가 동의하지 않으면 공방을 이어 간다. "
-  + "사실·코드·요구사항으로 판정할 수 있는 지적에는 쓰지 말고, 공방을 피하는 수단으로 쓰지 마라.\n";
-const DEFER_ROW = '{"id": "P5", "action": "defer", "grounds": "...", "options": ["안 A", "안 B"], "recommend": "..."}';
-const AGREE_ROW = '{"id": "P6", "action": "agree_defer", "recommend": "..."}';
-
-function parseDefer(p, where) {
-  const grounds = needStr(p, "grounds", where), recommend = needStr(p, "recommend", where);
-  const o = p.options;
-  if (!Array.isArray(o) || o.length < 2 || !o.every((x) => isStr(x) && x.trim())) {
-    throw new FormatError(`${where}: defer에는 options(선택지 문자열 2개 이상)가 필요합니다`);
-  }
-  return { grounds, options: o.map((x) => x.trim()), recommend };
-}
-
-const deferText = (df) => `${df.grounds} / 선택지: ${df.options.join(" | ")} / 권고: ${df.recommend}`;
-
-function reviewJson(rnd, answering, p1 = false, agreeing = false) {
+function reviewJson(rnd, answering) {
   // 검토 JSON 예시. 이번 라운드에 쓸 수 없는 필드(1라운드의 scope, 응답할 지적이 없을 때의 응답)는 넣지 않는다
   const rows = [`{"id": null, "action": "new", "problem": "...", "grounds": "...", "criterion": "해당 판단 기준",\n`
     + `   "replacement": {"target": "바꿀 부분 인용", "text": "대체 문안"}`
-    + (p1 ? `, "severity": "blocking"` : "")
     + (rnd > 1 ? `, "scope": "changed", "reason": "(missed일 때만) 놓친 이유"}` : "}")];
   if (answering) {
     rows.push('{"id": "P2", "action": "keep", "grounds": "..."}', '{"id": "P3", "action": "withdraw", "grounds": "..."}',
       '{"id": "P4", "action": "confirm"}');
-    if (p1) rows.push(DEFER_ROW);
-    if (agreeing) rows.push(AGREE_ROW);
   }
   let s = "```json\n{\"points\": [\n  " + rows.join(",\n  ") + "\n], \"approve\": false}\n```\n"
     + "- 예시 항목을 그대로 복사하지 마라. 응답하는 지적의 id는 위 [응답할 지적]의 ID를 쓴다. 낼 것이 없으면 points는 []로 둔다.\n"
     + "- 새 지적은 id를 null로 둔다. replacement는 필요할 때만 쓴다.\n";
-  if (p1) s += "- severity: blocking 또는 minor.\n";
   if (rnd > 1) {
     s += "- scope: 직전 수정에서 바뀐 부분이나 그 영향이면 changed, 원래 있던 내용을 앞서 놓쳤거나 미룬 것이면 missed와 그 이유(reason).\n";
   }
@@ -514,12 +486,6 @@ const REVISE_JSON = `\`\`\`json
 ], "full_rewrite": false, "questions": []}
 \`\`\`
 `;
-
-function reviseJson(p1, agreeing) {
-  // p1이면 defer 예시를, 검토자가 사용자 결정을 제안한 지적이 있으면 agree_defer 예시를 응답 목록에 더한다
-  const rows = [...(p1 ? [DEFER_ROW] : []), ...(agreeing ? [AGREE_ROW] : [])].map((r) => r.replace('"action"', '"reply"'));
-  return rows.length ? REVISE_JSON.replace('"grounds": "..."}\n]', `"grounds": "..."},\n  ${rows.join(",\n  ")}\n]`) : REVISE_JSON;
-}
 
 const QUESTIONS_RULE = "검토자에게 확인받을 미정 사항(남은 쟁점, 검토 요청)은 본문에 적지 말고 JSON의 questions에 한 문장씩 넣어라. "
   + "검토자가 동의하거나 반대 의견을 내야 합의할 수 있다. 없으면 빈 목록으로 둔다.\n";
@@ -676,10 +642,8 @@ async function stepDraft(st, d) {
 
 async function stepReview(st, d) {
   const x = st.author, y = OTHER[st.author];
-  const rnd = st.round, cap = newCap(st), p1 = st.prompt_variant === "p1";
-  const awaiting = Object.entries(st.points)
-    .filter(([, p]) => ["accepted", "rebutted"].includes(p.status) || (p.status === "deferred" && p.defer.by === x)).map(([pid]) => pid);
-  const agreeing = awaiting.some((pid) => st.points[pid].status === "deferred");
+  const rnd = st.round, cap = newCap(st);
+  const awaiting = Object.entries(st.points).filter(([, p]) => ["accepted", "rebutted"].includes(p.status)).map(([pid]) => pid);
 
   // 라운드마다 같은 부분(header, 독립 답변, 판단 기준)을 앞에 둬 접두부 캐시가 맞게 한다
   // review_r1이 criteria면 2라운드부터 자기 독립 답변 전문을 빼고 판단 기준만 준다 (시험용, 기본 full)
@@ -709,27 +673,19 @@ async function stepReview(st, d) {
         s += `- ${pid}: ${NAMES[x]}의 질문 — ${h.text}\n  동의하면 confirm, 다른 의견이면 keep(근거 필수)\n`;
         continue;
       }
-      const kind = { accepted: "수용", rebutted: "반박", deferred: "사용자 결정 제안" }[p.status];
+      const kind = p.status === "accepted" ? "수용" : "반박";
       s += pointText(pid, p, priorHistory(p) + `  ${NAMES[x]}의 응답: ${kind}` + (h.text ? ` — ${h.text}` : "") + "\n");
     }
     s += `- ${NAMES[x]}가 수용한 지적: 초안에 맞게 반영됐으면 confirm, 반영이 부족하면 keep(근거 필수)\n`
       + `- ${NAMES[x]}가 반박한 지적: 반박을 받아들이면 withdraw(어떤 근거로 철회하는지 필수), `
-      + "아니면 keep(재반박 필수)\n";
-    if (agreeing) {
-      s += `- ${NAMES[x]}가 사용자 결정으로 넘기자고 제안한 지적: 동의하면 agree_defer(너의 권고 recommend 필수), `
-        + "아니면 keep(사실·코드·요구사항으로 가릴 수 있는 근거 필수)\n";
-    }
-    if (p1) s += "- 수용·반박된 지적도 사용자가 정해야 할 문제라고 보면 defer로 제안할 수 있다\n";
-    s += "쉽게 철회하지 말고, 근거가 충분할 때만 철회하라.\n";
+      + "아니면 keep(재반박 필수)\n쉽게 철회하지 말고, 근거가 충분할 때만 철회하라.\n";
     if (awaiting.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
   }
-  if (p1) s += "\n" + SEVERITY_RULE + DEFER_RULE;
   s += "\n" + (rnd >= st.max_rounds
-    ? "이번이 마지막 라운드다. 승인을 막을 만한 문제가 있을 때만 새 지적을 내라. 추가 수정은 없으며, "
-      + (p1 ? "blocking 지적이 남으면 합의 실패, minor 지적만 남으면 조건부 합의로 끝난다. " : "지적이 남으면 합의 실패로 끝난다. ")
+    ? "이번이 마지막 라운드다. 승인을 막을 만한 문제가 있을 때만 새 지적을 내라. 추가 수정은 없으며, 지적이 남으면 합의 실패로 끝난다. "
     : "")
     + `새 지적은 최대 ${cap}개까지 낼 수 있다. 새 지적에는 문제, 근거, 해당 판단 기준을 적고, 필요하면 대체 문안을 제시하라.\n`;
-  s += "남은 지적이 없고 새 지적도 없을 때만 approve를 true로 하라.\n" + JSON_TAIL + reviewJson(rnd, awaiting.length > 0, p1, agreeing);
+  s += "남은 지적이 없고 새 지적도 없을 때만 approve를 true로 하라.\n" + JSON_TAIL + reviewJson(rnd, awaiting.length > 0);
 
   const validate = (body, data) => {
     const nw = structuredClone(st);
@@ -753,7 +709,6 @@ async function stepReview(st, d) {
           if (!["changed", "missed"].includes(scope)) throw new FormatError(`${where}: scope는 changed 또는 missed여야 합니다`);
           if (scope === "missed") scopeReason = needStr(p, "reason", where);
         }
-        if (p1 && !["blocking", "minor"].includes(p.severity)) throw new FormatError(`${where}: severity는 blocking 또는 minor여야 합니다`);
         const pid = `P${nw.next_point}`;
         nw.next_point += 1;
         nw.points[pid] = {
@@ -761,7 +716,6 @@ async function stepReview(st, d) {
           criterion: isStr(p.criterion) ? p.criterion : "",
           replacement: isDict(rep) && rep.text ? rep : null,
           ...(scope ? { scope, scope_reason: scopeReason } : {}),
-          ...(p1 ? { severity: p.severity } : {}),
           status: "open", closed_how: null, clash: 0,
           history: [{ round: rnd, who: y, action: "new", text: grounds }],
         };
@@ -772,25 +726,9 @@ async function stepReview(st, d) {
       if (cur == null || cur.status === "closed") throw new FormatError(`${pid}: 없는 지적이거나 이미 종료된 지적입니다`);
       if (seen.has(pid)) throw new FormatError(`${pid}: 두 번 응답했습니다`);
       seen.add(pid);
-      const allowed = cur.status === "deferred"
-        ? (cur.defer.by === x ? ["agree_defer", "keep"] : null)
-        : { accepted: ["confirm", "keep"], rebutted: ["withdraw", "keep"] }[cur.status]?.concat(p1 ? ["defer"] : []);
+      const allowed = { accepted: ["confirm", "keep"], rebutted: ["withdraw", "keep"] }[cur.status];
       if (allowed == null) throw new FormatError(`${pid}: ${NAMES[x]}가 응답할 차례인 지적입니다`);
       if (!allowed.includes(act)) throw new FormatError(`${pid}: 이 지적에는 ${allowed.join(" 또는 ")}만 쓸 수 있습니다`);
-      if (act === "defer") {
-        const df = parseDefer(p, pid);
-        cur.history.push({ round: rnd, who: y, action: act, text: deferText(df) });
-        cur.status = "deferred";
-        cur.defer = { by: y, grounds: df.grounds, options: df.options, recommend: { [y]: df.recommend } };
-        return;
-      }
-      if (act === "agree_defer") {
-        const rec = needStr(p, "recommend", pid);
-        cur.history.push({ round: rnd, who: y, action: act, text: rec });
-        cur.defer.recommend[y] = rec;
-        [cur.status, cur.closed_how] = ["closed", "user"];
-        return;
-      }
       const text = act === "confirm" ? "" : needStr(p, "grounds", pid);
       cur.history.push({ round: rnd, who: y, action: act, text });
       if (act === "confirm") {
@@ -799,10 +737,8 @@ async function stepReview(st, d) {
       } else if (act === "withdraw") {
         [cur.status, cur.closed_how] = ["closed", "withdrawn"];
       } else {
-        // 반박이나 사용자 결정 제안에 맞선 keep은 의견 충돌로 센다
-        if (["rebutted", "deferred"].includes(cur.status)) cur.clash += 1;
+        if (cur.status === "rebutted") cur.clash += 1;
         cur.status = "open";
-        delete cur.defer;
       }
     });
     if (added > cap) throw new FormatError(`새 지적은 최대 ${cap}개입니다 (${added}개)`);
@@ -821,8 +757,7 @@ async function stepReview(st, d) {
       if (h.round === rnd && h.who === y) {
         const isNew = h.action === "new";
         const detail = (isNew ? p.problem + " / " : "") + h.text + (isNew && p.scope_reason ? ` / 놓친 이유: ${p.scope_reason}` : "");
-        log += `- ${pid} ${h.action}` + (isNew && p.scope ? ` [${p.scope}]` : "") + (isNew && p.severity ? ` [${p.severity}]` : "")
-          + (detail ? `: ${detail}` : "") + "\n";
+        log += `- ${pid} ${h.action}` + (isNew && p.scope ? ` [${p.scope}]` : "") + (detail ? `: ${detail}` : "") + "\n";
       }
     }
   }
@@ -830,12 +765,15 @@ async function stepReview(st, d) {
 
   const left = unresolved(st);
   if (!left.length) {
-    if (!st.clean_final) return finish(st, d);
+    if (!st.clean_final) return finish(st, d, "합의");
     st.pending_step = "clean";
     return st;
   }
-  if (rnd >= st.max_rounds) return finish(st, d, "max");
-  if (left.every((pid) => st.points[pid].clash >= 2)) return finish(st, d, "stall");
+  if (rnd >= st.max_rounds) {
+    const detail = left.every((pid) => leftKind(st, pid) === "반영 부족") ? "세부 미해결" : "미수렴";
+    return finish(st, d, "합의 실패", `${detail} · 최대 라운드 도달`);
+  }
+  if (left.every((pid) => st.points[pid].clash >= 2)) return finish(st, d, "합의 실패", "교착");
   st.round += 1;
   st.pending_step = "revise";
   return st;
@@ -843,10 +781,8 @@ async function stepReview(st, d) {
 
 async function stepRevise(st, d) {
   const x = st.author, y = OTHER[st.author];
-  const rnd = st.round, p1 = st.prompt_variant === "p1";
-  const opens = Object.entries(st.points)
-    .filter(([, p]) => p.status === "open" || (p.status === "deferred" && p.defer.by === y)).map(([pid]) => pid);
-  const agreeing = opens.some((pid) => st.points[pid].status === "deferred");
+  const rnd = st.round;
+  const opens = Object.entries(st.points).filter(([, p]) => p.status === "open").map(([pid]) => pid);
 
   let s = header(st, x) + `\n[수정 · 라운드 ${rnd}/${st.max_rounds}]\n너는 작성자다. `
     + `검토자 ${NAMES[y]}의 지적에 응답하고 초안을 고쳐라.\n`
@@ -854,24 +790,19 @@ async function stepRevise(st, d) {
     + "\n[응답할 지적] 아래 지적마다 정확히 한 번씩 응답하라.\n";
   for (const pid of opens) {
     const p = st.points[pid], h = lastBy(p, y);
-    const latest = { keep: "최신 의견", defer: "사용자 결정 제안" }[h.action];
-    s += pointText(pid, p, priorHistory(p) + (latest ? `  ${NAMES[y]}의 ${latest}: ${h.text}\n` : ""));
+    s += pointText(pid, p, priorHistory(p) + (h.action === "keep" ? `  ${NAMES[y]}의 최신 의견: ${h.text}\n` : ""));
   }
   if (opens.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
   s += "- 수용(accept): 초안에 반영한다. 지적(또는 대체 문안)대로 반영했으면 applied=as_is, "
     + "고쳐서 반영했으면 applied=modified와 이유(reason)\n"
     + "- 반박(rebut): 반영하지 않고 근거(grounds)를 적는다\n"
-    + (p1 ? "- 사용자 결정 제안(defer): 사용자가 정해야 할 문제라고 보면 grounds, options, recommend를 적는다\n" : "")
-    + (agreeing ? `- ${NAMES[y]}가 사용자 결정으로 넘기자고 제안한 지적: 동의하면 agree_defer(너의 권고 recommend 필수), `
-      + "동의하지 않으면 accept 또는 rebut로 응답한다\n" : "")
-    + (p1 ? DEFER_RULE : "")
     + "초안 전체를 다시 쓰지 말고, 바꿀 부분만 edits로 내라. target은 그 edit을 적용하는 시점의 초안에서 정확히 한 번 나오는 "
     + "연속 구간을 원문 그대로 복사한 것이고, text는 그 자리에 들어갈 새 문안이다. target은 짧게 잡되, "
     + "반복되는 줄을 구별하거나 여러 줄을 함께 바꿔야 하면 필요한 앞뒤 문맥을 넣어라. "
     + "edits는 적힌 순서대로 적용되므로, 뒤의 edit은 앞선 edit을 적용한 결과를 기준으로 써라. "
     + "지적과 관계없는 부분은 바꾸지 마라. 본문에는 지적별 응답 설명만 짧게 써라.\n"
     + "구조가 크게 바뀌어 edits로 나타내기 어려울 때만 full_rewrite를 true로 하고 본문에 수정된 초안 전체를 써라.\n"
-    + QUESTIONS_RULE + JSON_TAIL + reviseJson(p1, agreeing);
+    + QUESTIONS_RULE + JSON_TAIL + REVISE_JSON;
 
   let qlog = "";
   const validate = (body, data) => {
@@ -884,11 +815,9 @@ async function stepRevise(st, d) {
       if (!isDict(r)) throw new FormatError(`responses[${i}]가 객체가 아닙니다`);
       const pid = r.id;
       const cur = isStr(pid) ? own(nw.points, pid) : undefined;
-      if (cur == null || !opens.includes(pid)) throw new FormatError(`${pid}: 응답할 차례인 지적이 아닙니다`);
+      if (cur == null || cur.status !== "open") throw new FormatError(`${pid}: 응답할 차례인 지적이 아닙니다`);
       if (seen.has(pid)) throw new FormatError(`${pid}: 두 번 응답했습니다`);
       seen.add(pid);
-      const replies = ["accept", "rebut", ...(cur.status === "deferred" ? ["agree_defer"] : p1 ? ["defer"] : [])];
-      if (!replies.includes(r.reply)) throw new FormatError(`${pid}: reply는 ${replies.join(" 또는 ")}여야 합니다`);
       if (r.reply === "accept") {
         const applied = r.applied;
         if (!["as_is", "modified"].includes(applied)) throw new FormatError(`${pid}: applied는 as_is 또는 modified여야 합니다`);
@@ -899,18 +828,9 @@ async function stepRevise(st, d) {
         const text = needStr(r, "grounds", pid);
         cur.status = "rebutted";
         cur.history.push({ round: rnd, who: x, action: "rebut", text });
-      } else if (r.reply === "defer") {
-        const df = parseDefer(r, pid);
-        cur.status = "deferred";
-        cur.defer = { by: x, grounds: df.grounds, options: df.options, recommend: { [x]: df.recommend } };
-        cur.history.push({ round: rnd, who: x, action: "defer", text: deferText(df) });
       } else {
-        const rec = needStr(r, "recommend", pid);
-        cur.defer.recommend[x] = rec;
-        [cur.status, cur.closed_how] = ["closed", "user"];
-        cur.history.push({ round: rnd, who: x, action: "agree_defer", text: rec });
+        throw new FormatError(`${pid}: reply는 accept 또는 rebut여야 합니다`);
       }
-      if (r.reply === "accept" || r.reply === "rebut") delete cur.defer;   // 검토자의 사용자 결정 제안을 받지 않았다
     });
     const missing = opens.filter((pid) => !seen.has(pid));
     if (missing.length) throw new FormatError(`응답하지 않은 지적: ${missing.join(", ")}`);
@@ -944,51 +864,34 @@ async function stepClean(st, d) {
     + `[합의된 최종 초안 v${st.draft_version}]\n${st.draft}\n`;
   st.clean = await callStep(st, d, x, "clean", prompt, false, (body) => body);
   appendLog(d, `\n## 정리본 · ${NAMES[x]}\n\nfinal.md에 저장했다. 정리 전 초안(v${st.draft_version})은 final_raw.md에 남긴다.`);
-  return finish(st, d);
+  return finish(st, d, "합의");
 }
 
-// minor(p1에서 검토자가 붙인 심각도)가 아닌 남은 지적. 심각도가 없는 지적(p0, 작성자 질문)은 blocking으로 본다
-const blockingLeft = (st) => unresolved(st).filter((pid) => st.points[pid].severity !== "minor");
-const userDecisions = (st) => Object.entries(st.points).filter(([, p]) => p.closed_how === "user");
-
-function outcome(st, end) {
-  // 결과 우선순위: 합의 실패 > 사용자 결정 필요 > 조건부 합의 > 합의. end는 남은 지적이 있을 때 끝난 까닭(max | stall)
-  const why = { max: "최대 라운드 도달", stall: "교착" }[end] ?? "";
-  if (blockingLeft(st).length) return ["합의 실패", end === "stall" ? why : `미수렴 · ${why}`];
-  const minor = unresolved(st).length ? `${why} · minor 지적만 남음` : "";
-  if (userDecisions(st).length) return ["사용자 결정 필요", minor];
-  return minor ? ["조건부 합의", minor] : ["합의", ""];
-}
-
-function finish(st, d, end = "") {
+function finish(st, d, result, reason = "") {
   [st.status, st.pending_step] = ["done", null];
-  [st.result, st.end_reason] = outcome(st, end);
+  [st.result, st.fail_reason] = [result, reason];
   if (st.clean) writeText(path.join(d, "final_raw.md"), st.draft);
   writeText(path.join(d, "final.md"), st.clean ?? st.draft);
   appendLog(d, "\n" + report(st));
   return st;
 }
 
+// 남은 지적을 공방 이력의 작성자 마지막 응답으로 분류한다. 결과 보고에만 쓰고 토의 진행·프롬프트에는 쓰지 않는다
+const LEFT_KINDS = ["반영 부족", "질문 미합의", "미검토", "반박 대립"];
+function leftKind(st, pid) {
+  const h = lastBy(st.points[pid], st.author);
+  if (!h) return "미검토";                       // 작성자가 아직 보지 못한 지적 (마지막 재검토의 새 지적)
+  if (h.action === "question") return "질문 미합의";   // 작성자 질문에 검토자가 반대
+  if (h.action === "rebut") return "반박 대립";        // 작성자 반박에 검토자가 유지
+  return "반영 부족";                            // 작성자가 수용했으나 검토자가 반영이 부족하다고 유지
+}
+
 function report(st) {
   const x = st.author, y = OTHER[st.author];
-  const p1 = st.prompt_variant === "p1";
-  const left = unresolved(st), decisions = userDecisions(st);
-  let s = `## 결과: ${st.result}` + (st.end_reason ? ` (${st.end_reason})` : "") + "\n\n";
+  let s = `## 결과: ${st.result}` + (st.fail_reason ? ` (${st.fail_reason})` : "") + "\n\n";
   s += `- 작성자: ${NAMES[x]} / 검토자: ${NAMES[y]}\n`
     + (st.clean ? `- 최종본: final.md (정리본) · 정리 전 초안: final_raw.md (v${st.draft_version})\n`
       : `- 최종 초안: final.md (v${st.draft_version})\n`);
-  if (p1) {
-    const nb = blockingLeft(st).length;
-    s += `- 남은 지적: ${left.length}개 (blocking ${nb} · minor ${left.length - nb}) · 사용자 결정 사항: ${decisions.length}개\n`;
-  }
-  if (decisions.length) {
-    s += "\n사용자 결정 사항:\n";
-    for (const [pid, p] of decisions) {
-      s += `- ${pid}: ${p.problem}\n  사용자가 정해야 하는 까닭 (${NAMES[p.defer.by]}): ${p.defer.grounds}\n`
-        + p.defer.options.map((o, i) => `  선택지 ${i + 1}: ${o}\n`).join("")
-        + WHO.map((w) => `  ${NAMES[w]} 권고: ${p.defer.recommend[w]}\n`).join("");
-    }
-  }
   const closed = Object.entries(st.points).filter(([, p]) => p.status === "closed");
   if (closed.length) s += "\n지적 처리:\n" + closed.map(([pid, p]) => `- ${pid} ${HOW_KO[p.closed_how]}: ${p.problem}\n`).join("");
   const missed = Object.entries(st.points).filter(([, p]) => p.scope === "missed").map(([pid]) => pid);
@@ -996,13 +899,14 @@ function report(st) {
   const withdrawn = closed.filter(([, p]) => p.closed_how === "withdrawn");
   s += `\n철회된 지적: ${withdrawn.length}개\n`;
   s += withdrawn.map(([pid, p]) => `- ${pid} 철회 근거: ${lastBy(p, y).text}\n`).join("");
+  const left = unresolved(st);
   if (left.length) {
-    s += "\n남은 지적:\n";
+    const count = (k) => left.filter((pid) => leftKind(st, pid) === k).length;
+    s += `\n남은 지적: ${left.length}개 (${LEFT_KINDS.map((k) => `${k} ${count(k)}`).join(" · ")})\n`;
     for (const pid of left) {
       const p = st.points[pid];
       const hx = lastBy(p, x), hy = lastBy(p, y);
-      const tag = p1 ? ` [${p.severity ?? "blocking"}]` : "";
-      s += `- ${pid}${tag}: ${p.problem}\n`;
+      s += `- ${pid} [${leftKind(st, pid)}]: ${p.problem}\n`;
       if (hx) s += `  ${NAMES[x]} 마지막 응답 (${hx.action}): ${hx.text}\n`;
       s += `  ${NAMES[y]} 마지막 응답 (${hy.action}): ${hy.text}\n`;
     }
@@ -1023,8 +927,7 @@ function printStatus(d, st) {
   }
   const wait = { open: `${NAMES[x]} 응답 대기`, accepted: `${NAMES[y]} 확인 대기(수용됨)`, rebutted: `${NAMES[y]} 응답 대기(반박됨)` };
   for (const [pid, p] of Object.entries(st.points)) {
-    const state = p.status === "closed" ? `종료(${HOW_KO[p.closed_how]})`
-      : p.status === "deferred" ? `${NAMES[OTHER[p.defer.by]]} 동의 대기(사용자 결정 제안)` : wait[p.status];
+    const state = p.status === "closed" ? `종료(${HOW_KO[p.closed_how]})` : wait[p.status];
     const stall = p.status === "open" && p.clash >= 2 ? " · 교착" : "";
     print(`  ${pid} ${state}${stall}: ${p.problem}`);
   }
@@ -1080,7 +983,6 @@ const STEPS = { r1: stepR1, draft: stepDraft, review: stepReview, revise: stepRe
 function fakeAuto(st, tag, who, attempt) {
   // --dry-run 용 가짜 응답. scenario로 합의·교착·최대 라운드·형식 오류·호출 실패를 만든다
   const sc = st.scenario, rnd = st.round, pts = st.points;
-  const keepAll = ["maxround", "minor_left"].includes(sc);   // minor_left는 maxround와 같게 흘러가고 지적만 minor다 (p1)
   if (tag === "r1") {
     const crit = { criteria: [`${NAMES[who]} 기준`, "비용"] };
     return `(${NAMES[who]}) 독립 답변\n\n\`\`\`json\n${JSON.stringify(crit)}\n\`\`\``;
@@ -1098,38 +1000,30 @@ function fakeAuto(st, tag, who, attempt) {
     let out = [];
     for (const [pid, p] of Object.entries(pts)) {
       if (sc === "question" && p.raised_by === "author" && attempt === 1) continue;   // 첫 시도는 작성자 질문을 빠뜨린다
-      if (p.status === "accepted") out.push({ id: pid, action: keepAll ? "keep" : "confirm", grounds: "가짜 근거" });
-      else if (p.status === "rebutted" && sc === "user_decision") {   // 반박된 지적은 검토자가 사용자 결정으로 넘기자고 제안한다
-        out.push({ id: pid, action: "defer", grounds: "가짜 정책 문제", options: ["안 A", "안 B"], recommend: "안 B" });
-      } else if (p.status === "rebutted") out.push({ id: pid, action: sc === "stall" ? "keep" : "withdraw", grounds: "가짜 근거" });
-      else if (p.status === "deferred" && p.defer.by === st.author) out.push({ id: pid, action: "agree_defer", recommend: "안 A" });
+      if (p.status === "accepted") out.push({ id: pid, action: sc === "maxround" ? "keep" : "confirm", grounds: "가짜 근거" });
+      else if (p.status === "rebutted") out.push({ id: pid, action: sc === "stall" ? "keep" : "withdraw", grounds: "가짜 근거" });
     }
     if (sc === "late_point" && rnd === 2) {   // 첫 시도는 scope를 빠뜨려 형식 오류를 낸다
       out.push({ id: null, action: "new", problem: "늦게 나온 문제", grounds: "가짜 근거", criterion: "비용",
         ...(attempt > 1 ? { scope: "missed", reason: "가짜 놓친 이유" } : {}) });
     }
     if (rnd === 1) {
-      const n = ["stall", "maxround", "minor_left"].includes(sc) ? 1 : 2;
-      const sev = st.prompt_variant === "p1" ? { severity: sc === "minor_left" ? "minor" : "blocking" } : {};
+      const n = ["stall", "maxround"].includes(sc) ? 1 : 2;
       out = out.concat(Array.from({ length: n }, (_, i) =>
-        ({ id: null, action: "new", problem: `가짜 문제 ${i + 1}`, grounds: "가짜 근거", criterion: "비용", ...sev })));
+        ({ id: null, action: "new", problem: `가짜 문제 ${i + 1}`, grounds: "가짜 근거", criterion: "비용" })));
     }
-    let approve = out.every((o) => ["confirm", "withdraw", "agree_defer"].includes(o.action));
+    let approve = out.every((o) => ["confirm", "withdraw"].includes(o.action));
     if (sc === "badapprove" && rnd === 1 && attempt === 1) approve = true;
     return `검토 의견\n\n\`\`\`json\n${JSON.stringify({ points: out, approve })}\n\`\`\``;
   }
   const rs = [], v = st.draft_version;
-  Object.entries(pts).filter(([, p]) => p.status === "deferred" && p.defer.by !== st.author)
-    .forEach(([pid]) => rs.push({ id: pid, reply: "agree_defer", recommend: "안 A" }));
   Object.entries(pts).filter(([, p]) => p.status === "open").forEach(([pid], i) => {
-    if (sc === "user_decision" && i === 0) {   // 첫 시도는 options를 빠뜨려 형식 오류를 낸다
-      rs.push({ id: pid, reply: "defer", grounds: "가짜 선호 문제", recommend: "안 A", ...(attempt > 1 ? { options: ["안 A", "안 B"] } : {}) });
-    } else if (sc === "stall" || (!keepAll && i % 2 === 1)) rs.push({ id: pid, reply: "rebut", grounds: "가짜 반박" });
-    else if (keepAll) rs.push({ id: pid, reply: "accept", applied: "modified", reason: "가짜 사유" });
+    if (sc === "stall" || (sc !== "maxround" && i % 2 === 1)) rs.push({ id: pid, reply: "rebut", grounds: "가짜 반박" });
+    else if (sc === "maxround") rs.push({ id: pid, reply: "accept", applied: "modified", reason: "가짜 사유" });
     else rs.push({ id: pid, reply: "accept", applied: "as_is" });
   });
-  // maxround·minor_left는 전체 다시 쓰기, 나머지는 패치. patch_miss는 2라운드 첫 시도에 초안에 없는 target을 낸다
-  if (keepAll) {
+  // maxround는 전체 다시 쓰기, 나머지는 패치. patch_miss는 2라운드 첫 시도에 초안에 없는 target을 낸다
+  if (sc === "maxround") {
     return `## 판단 기준\n- 비용\n\n(${NAMES[who]}) 통합 초안 v${v + 1}\n\n`
       + `\`\`\`json\n${JSON.stringify({ responses: rs, full_rewrite: true })}\n\`\`\``;
   }
@@ -1138,11 +1032,10 @@ function fakeAuto(st, tag, who, attempt) {
   return `지적별 응답 설명\n\n\`\`\`json\n${JSON.stringify({ responses: rs, edits })}\n\`\`\``;
 }
 
-// wording·converge는 수동 모드 전용, badapprove·late_point·patch_miss·question·minor_left·user_decision은 자동 모드 전용.
-// minor_left·user_decision은 prompt_variant가 p1인 spec에서 쓴다. format_halt는 수동 모드에서 누락 처리가 된다.
+// wording·converge는 수동 모드 전용, badapprove·late_point·patch_miss·question은 자동 모드 전용. format_halt는 수동 모드에서 누락 처리가 된다.
 // 비교 모드는 callfail만 쓰고 나머지는 보통 답변이 된다
 const SCENARIOS = ["agree", "stall", "maxround", "format", "format_halt", "badapprove", "callfail", "wording", "converge",
-  "late_point", "patch_miss", "question", "minor_left", "user_decision"];
+  "late_point", "patch_miss", "question"];
 
 function nextAuthor() {
   // 토의마다 첫 작성자를 번갈아 정한다 (직전 자동 모드 토의의 반대쪽)
@@ -2517,8 +2410,6 @@ async function cmdStart(a) {
   const via = spec.via ?? null;
   const reviewR1 = spec.review_r1 ?? "full";
   if (!["full", "criteria"].includes(reviewR1)) die(`spec의 review_r1은 "full" 또는 "criteria"여야 합니다`);
-  const promptVariant = spec.prompt_variant ?? "p0";
-  if (!["p0", "p1"].includes(promptVariant)) die(`spec의 prompt_variant는 "p0" 또는 "p1"이어야 합니다`);
   const fixedDir = spec.fixed_empty_dir ?? false;
   if (typeof fixedDir !== "boolean") die("spec의 fixed_empty_dir은 true 또는 false여야 합니다");
   const usage = spec.usage ?? false;
@@ -2608,16 +2499,15 @@ async function cmdStart(a) {
       author, dry_run: a.dry_run, scenario: a.scenario,
       status: "running", pending_step: "r1", halt_reason: null,
       round: 0, r1: {}, criteria: {}, draft: "", draft_version: 0,
-      points: {}, next_point: 1, result: null, end_reason: "",
+      points: {}, next_point: 1, result: null, fail_reason: "",
       clean_final: spec.clean_final ?? true,   // 합의 뒤 토의 경과 표현을 뺀 정리본을 만든다
-      review_r1: reviewR1, prompt_variant: promptVariant,
+      review_r1: reviewR1,
       ...(fixedDir ? { fixed_empty_dir: true } : {}),
       ...(usage ? { usage: true } : {}),
     };
     save(d, st);
     appendLog(d, `# ${topic}\n\n- 모드: 자동 모드\n- 시작: ${clock(now)}\n`
-      + `- 작성자: ${NAMES[author]} / 검토자: ${NAMES[OTHER[author]]}\n`
-      + (promptVariant === "p1" ? "- 프롬프트 변형: p1 (심각도·사용자 결정 넘기기)\n" : "") + meta);
+      + `- 작성자: ${NAMES[author]} / 검토자: ${NAMES[OTHER[author]]}\n` + meta);
   }
   await runPending(d, st);
 }
