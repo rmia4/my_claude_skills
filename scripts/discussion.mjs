@@ -460,19 +460,16 @@ const HOW_KO = { applied: "반영", modified: "고쳐 반영", withdrawn: "철�
 
 function reviewJson(rnd, answering) {
   // 검토 JSON 예시. 이번 라운드에 쓸 수 없는 필드(1라운드의 scope, 응답할 지적이 없을 때의 응답)는 넣지 않는다
-  const rows = [`{"id": null, "action": "new", "problem": "...", "grounds": "...", "criterion": "해당 판단 기준",\n`
+  const rows = [`{"id": null, "action": "new", "problem": "...", "grounds": "...", "criterion": "Q1",\n`
     + `   "replacement": {"target": "바꿀 부분 인용", "text": "대체 문안"}`
     + (rnd > 1 ? `, "scope": "changed", "reason": "(missed일 때만) 놓친 이유"}` : "}")];
   if (answering) {
     rows.push('{"id": "P2", "action": "keep", "grounds": "..."}', '{"id": "P3", "action": "withdraw", "grounds": "..."}',
       '{"id": "P4", "action": "confirm"}');
   }
-  let s = "```json\n{\"points\": [\n  " + rows.join(",\n  ") + "\n], \"approve\": false}\n```\n"
+  let s = "```json\n{\"points\": [\n  " + rows.join(",\n  ") + "\n]}\n```\n"
     + "- 예시 항목을 그대로 복사하지 마라. 응답하는 지적의 id는 위 [응답할 지적]의 ID를 쓴다. 낼 것이 없으면 points는 []로 둔다.\n"
     + "- 새 지적은 id를 null로 둔다. replacement는 필요할 때만 쓴다.\n";
-  if (rnd > 1) {
-    s += "- scope: 직전 수정에서 바뀐 부분이나 그 영향이면 changed, 원래 있던 내용을 앞서 놓쳤거나 미룬 것이면 missed와 그 이유(reason).\n";
-  }
   return s;
 }
 
@@ -487,8 +484,7 @@ const REVISE_JSON = `\`\`\`json
 \`\`\`
 `;
 
-const QUESTIONS_RULE = "검토자에게 확인받을 미정 사항(남은 쟁점, 검토 요청)은 본문에 적지 말고 JSON의 questions에 한 문장씩 넣어라. "
-  + "검토자가 동의하거나 반대 의견을 내야 합의할 수 있다. 없으면 빈 목록으로 둔다.\n";
+const QUESTIONS_RULE = "합의에 필요한 미정 사항만 본문이 아닌 JSON의 questions에 한 문장씩 넣어라. 없으면 [].\n";
 
 function parseQuestions(data) {
   const q = data.questions ?? [];
@@ -536,7 +532,10 @@ function header(st, who) {
   if (st.background) s += `\n[배경]\n${st.background}\n`;
   if (st.requirements.length) {
     // 수동 모드는 요구사항을 {"id", "text", "round"}로 저장한다
-    s += "\n[요구사항]\n" + bullets(st.requirements.map((r) => (isDict(r) ? r.text : r)));
+    // 자동 모드는 번호를 붙여 새 지적의 criterion에서 가리키게 한다
+    s += "\n[요구사항]\n" + (st.mode === "auto"
+      ? st.requirements.map((r, i) => `Q${i + 1}. ${r}\n`).join("")
+      : bullets(st.requirements.map((r) => (isDict(r) ? r.text : r))));
   }
   if (st.context) s += `\n[참조 자료]\n${st.context}\n`;
   return s;
@@ -622,13 +621,13 @@ async function stepR1(st, d) {
 async function stepDraft(st, d) {
   const x = st.author, y = OTHER[st.author];
   const prompt = header(st, x) + "\n[2단계: 통합 초안]\n너는 작성자다. 아래 두 독립 답변을 대등하게 검토해 "
-    + `하나의 통합 초안을 써라. 이후 ${NAMES[y]}가 이 초안을 검토하고 지적한다.\n`
+    + "하나의 통합 초안을 써라.\n"
     + "초안 첫머리에 '## 판단 기준' 절을 두고 양측 판단 기준을 합친 목록을 적어라. "
     + "기준을 빼거나 합쳤다면 그 이유를 함께 적어라.\n본문에는 초안만 써라. " + QUESTIONS_RULE + "\n"
     + `[너의 독립 답변]\n${st.r1[x]}\n\n[너의 판단 기준]\n${bullets(st.criteria[x])}\n`
     + `[${NAMES[y]}의 독립 답변]\n${st.r1[y]}\n\n`
     + `[${NAMES[y]}의 판단 기준]\n${bullets(st.criteria[y])}`
-    + JSON_TAIL + '```json\n{"questions": ["검토자에게 확인받을 미정 사항"]}\n```\n';
+    + JSON_TAIL + '```json\n{"questions": []}\n```\n';
   const validate = (body, data) => {
     if (!body) throw new BodyError("본문(초안)이 비어 있습니다");
     return [body, parseQuestions(data)];
@@ -656,9 +655,7 @@ async function stepReview(st, d) {
     + `\n[현재 초안 v${st.draft_version}]\n${st.draft}\n`;
   if (rnd === 1) {
     s += "\n초안의 판단 기준 처리(제외·병합)에 이의가 있으면 그것도 지적으로 올려라.\n"
-      + "초안 전체를 끝까지 검토하고, 결론에 영향이 큰 순서로 지적하라. 같은 원인의 지적은 하나로 묶어라. "
-      + "다음 라운드부터 새 지적은 그 사이 바뀐 부분과 그 영향이 대상이다. "
-      + "놓쳤거나 개수 상한 때문에 미룬 문제는 그때 scope: missed와 그 이유로 낼 수 있다.\n";
+      + "초안 전체를 끝까지 검토하고, 결론에 영향이 큰 순서로 지적하라. 같은 원인의 지적은 하나로 묶어라.\n";
   } else {
     const ch = changedSections(st.prev_draft, st.draft);
     s += `\n[직전 수정(v${st.draft_version - 1} → v${st.draft_version})에서 바뀐 절]\n` + (ch.length ? bullets(ch) : "- 없음\n")
@@ -676,23 +673,21 @@ async function stepReview(st, d) {
       const kind = p.status === "accepted" ? "수용" : "반박";
       s += pointText(pid, p, priorHistory(p) + `  ${NAMES[x]}의 응답: ${kind}` + (h.text ? ` — ${h.text}` : "") + "\n");
     }
-    s += `- ${NAMES[x]}가 수용한 지적: 초안에 맞게 반영됐으면 confirm, 반영이 부족하면 keep(근거 필수)\n`
+    s += `- ${NAMES[x]}가 수용한 지적: 원래 문제가 해소됐으면 confirm, 남았으면 keep(근거 필수). 해소 뒤 남은 별개 문제는 새 지적으로 내라\n`
       + `- ${NAMES[x]}가 반박한 지적: 반박을 받아들이면 withdraw(어떤 근거로 철회하는지 필수), `
-      + "아니면 keep(재반박 필수)\n쉽게 철회하지 말고, 근거가 충분할 때만 철회하라.\n";
+      + "아니면 keep(재반박 필수)\n";
     if (awaiting.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
   }
   s += "\n" + (rnd >= st.max_rounds
     ? "이번이 마지막 라운드다. 승인을 막을 만한 문제가 있을 때만 새 지적을 내라. 추가 수정은 없으며, 지적이 남으면 합의 실패로 끝난다. "
     : "")
-    + `새 지적은 최대 ${cap}개까지 낼 수 있다. 새 지적에는 문제, 근거, 해당 판단 기준을 적고, 필요하면 대체 문안을 제시하라.\n`;
-  s += "남은 지적이 없고 새 지적도 없을 때만 approve를 true로 하라.\n" + JSON_TAIL + reviewJson(rnd, awaiting.length > 0);
+    + `새 지적은 최대 ${cap}개. 합의에 필요한 범위 안의 문제만 새 지적으로 내고, criterion에 요구사항 번호(없으면 사용자 요청 구절)를 적어라.\n`;
+  s += JSON_TAIL + reviewJson(rnd, awaiting.length > 0);
 
   const validate = (body, data) => {
     const nw = structuredClone(st);
     const pts = data.points;
-    if (!Array.isArray(pts) || typeof data.approve !== "boolean") {
-      throw new FormatError("'points'(목록)와 'approve'(true/false)가 필요합니다");
-    }
+    if (!Array.isArray(pts)) throw new FormatError("'points' 목록이 필요합니다");
     const seen = new Set();
     let added = 0;
     pts.forEach((p, i) => {
@@ -744,9 +739,6 @@ async function stepReview(st, d) {
     if (added > cap) throw new FormatError(`새 지적은 최대 ${cap}개입니다 (${added}개)`);
     const missing = awaiting.filter((pid) => !seen.has(pid));
     if (missing.length) throw new FormatError(`응답하지 않은 지적: ${missing.join(", ")}`);
-    const left = unresolved(nw);
-    if (data.approve && left.length) throw new FormatError(`남은 지적(${left.join(", ")})이 있는데 approve가 true입니다`);
-    if (!data.approve && !left.length) throw new FormatError("남은 지적이 없는데 approve가 false입니다");
     return nw;
   };
 
@@ -795,12 +787,10 @@ async function stepRevise(st, d) {
   if (opens.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
   s += "- 수용(accept): 초안에 반영한다. 지적(또는 대체 문안)대로 반영했으면 applied=as_is, "
     + "고쳐서 반영했으면 applied=modified와 이유(reason)\n"
-    + "- 반박(rebut): 반영하지 않고 근거(grounds)를 적는다\n"
-    + "초안 전체를 다시 쓰지 말고, 바꿀 부분만 edits로 내라. target은 그 edit을 적용하는 시점의 초안에서 정확히 한 번 나오는 "
-    + "연속 구간을 원문 그대로 복사한 것이고, text는 그 자리에 들어갈 새 문안이다. target은 짧게 잡되, "
-    + "반복되는 줄을 구별하거나 여러 줄을 함께 바꿔야 하면 필요한 앞뒤 문맥을 넣어라. "
-    + "edits는 적힌 순서대로 적용되므로, 뒤의 edit은 앞선 edit을 적용한 결과를 기준으로 써라. "
-    + "지적과 관계없는 부분은 바꾸지 마라. 본문에는 지적별 응답 설명만 짧게 써라.\n"
+    + "- 반박(rebut): 반영하지 않고 근거(grounds)를 적는다. 범위 밖이거나 과한 요구는 근거를 들어 반박하라\n"
+    + "초안 전체를 다시 쓰지 말고 바꿀 부분만 edits로 내라. edits는 순서대로 적용되며, target은 적용 시점 초안에 한 번만 나오는 "
+    + "원문 구간(그대로 복사), text는 그 자리의 새 문안이다. "
+    + "관련 문장만 고치거나 줄여 필요한 내용을 반영하라. 본문에는 지적별 응답 설명만 짧게 써라.\n"
     + "구조가 크게 바뀌어 edits로 나타내기 어려울 때만 full_rewrite를 true로 하고 본문에 수정된 초안 전체를 써라.\n"
     + QUESTIONS_RULE + JSON_TAIL + REVISE_JSON;
 
@@ -1012,9 +1002,7 @@ function fakeAuto(st, tag, who, attempt) {
       out = out.concat(Array.from({ length: n }, (_, i) =>
         ({ id: null, action: "new", problem: `가짜 문제 ${i + 1}`, grounds: "가짜 근거", criterion: "비용" })));
     }
-    let approve = out.every((o) => ["confirm", "withdraw"].includes(o.action));
-    if (sc === "badapprove" && rnd === 1 && attempt === 1) approve = true;
-    return `검토 의견\n\n\`\`\`json\n${JSON.stringify({ points: out, approve })}\n\`\`\``;
+    return `검토 의견\n\n\`\`\`json\n${JSON.stringify({ points: out })}\n\`\`\``;
   }
   const rs = [], v = st.draft_version;
   Object.entries(pts).filter(([, p]) => p.status === "open").forEach(([pid], i) => {
@@ -1032,9 +1020,9 @@ function fakeAuto(st, tag, who, attempt) {
   return `지적별 응답 설명\n\n\`\`\`json\n${JSON.stringify({ responses: rs, edits })}\n\`\`\``;
 }
 
-// wording·converge는 수동 모드 전용, badapprove·late_point·patch_miss·question은 자동 모드 전용. format_halt는 수동 모드에서 누락 처리가 된다.
+// wording·converge는 수동 모드 전용, late_point·patch_miss·question은 자동 모드 전용. format_halt는 수동 모드에서 누락 처리가 된다.
 // 비교 모드는 callfail만 쓰고 나머지는 보통 답변이 된다
-const SCENARIOS = ["agree", "stall", "maxround", "format", "format_halt", "badapprove", "callfail", "wording", "converge",
+const SCENARIOS = ["agree", "stall", "maxround", "format", "format_halt", "callfail", "wording", "converge",
   "late_point", "patch_miss", "question"];
 
 function nextAuthor() {
