@@ -305,7 +305,8 @@ async function both(calls, who = WHO) {
 // ── 공통: 상태·파싱·재시도 (docs/common.md) ──────────────────────────
 const DISCUSSIONS = "discussions";   // 호출한 프로젝트 폴더에 쌓는다
 
-const JSON_BLOCK_RE = /```json[ \t]*\n([\s\S]*?)```/g;
+// 닫는 울타리는 줄 머리의 ```만 본다. JSON 문자열 안의 줄바꿈은 \n으로 이스케이프되므로 문자열에 든 코드 블록에서 끊기지 않는다
+const JSON_BLOCK_RE = /```json[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*(?=\r?\n|$)/g;
 const JSON_TAIL = "\n응답 맨 끝에 아래 형식의 ```json 코드 블록을 하나 붙여라.\n";
 
 function splitJson(text, needsJson) {
