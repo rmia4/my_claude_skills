@@ -28,6 +28,7 @@ spec.json 예 (mode는 필수: "auto", "manual", "compare", "codex" 또는 "fres
         "codex_effort" (참가 Codex 추론 노력 minimal|low|medium|high|xhigh, 없으면 Codex 설정 값을 쓴다),
         "first_author": "claude" | "codex" (자동 모드 전용, 시험용. 없으면 직전 자동 모드 토의와 번갈아 정한다),
         "review_r1": "full" | "criteria" (자동 모드 전용, 시험용. criteria면 2라운드부터 검토자에게 자기 독립 답변 대신 판단 기준만 준다)
+        "prompt_variant": "r" | "min" (자동 모드 전용, 시험용. r은 목표 문장만 더하고, min은 판단 지시와 그 검사를 뺀 최소 프롬프트. 없으면 기본)
         "fixed_empty_dir": true (측정 실험용. workdir가 없을 때 단계마다 새 임시 폴더 대신 토의마다 같은 경로의 빈 폴더에서 두 CLI를 실행한다)
         "usage": true (호출마다 토큰 사용량을 raw/usage.jsonl에 기록하고 상태 출력에 합계를 보인다. 기본은 끈다)
 
@@ -458,9 +459,19 @@ async function callStep(st, d, who, tag, prompt, needsJson, validate, lenient = 
 const STEP_KO = { r1: "R1 독립 답변", draft: "통합 초안", review: "검토", revise: "수정", clean: "정리본" };
 const HOW_KO = { applied: "반영", modified: "고쳐 반영", withdrawn: "철회" };
 
-function reviewJson(rnd, answering) {
+// prompt_variant (시험용, docs/model-test-plan-2.md): "r"은 목표 문장만 더하고, "min"은 목표 문장과 끝나는 조건을 주고
+// 판단 지시(질문, 기준 처리, 상한, 범위, 이력 규칙, applied 등)와 그 코드 검사를 뺀다. 없으면 기본 프롬프트 그대로
+const GOAL = "목표는 요구사항을 충족하는 결론이다. 요구사항을 충족하면 더 다듬을 여지가 있어도 합의할 수 있다.\n";
+const goal = (st) => (st.prompt_variant ? GOAL : "");
+const isMin = (st) => st.prompt_variant === "min";
+const endRule = (st) => "검토자가 응답할 지적을 모두 confirm·withdraw하고 새 지적을 내지 않으면 합의로 끝난다. "
+  + `라운드 ${st.max_rounds}가 끝날 때 지적이 남아 있으면 합의 실패다.\n`;
+
+function reviewJson(rnd, answering, min = false) {
   // 검토 JSON 예시. 이번 라운드에 쓸 수 없는 필드(1라운드의 scope, 응답할 지적이 없을 때의 응답)는 넣지 않는다
-  const rows = [`{"id": null, "action": "new", "problem": "...", "grounds": "...", "criterion": "Q1",\n`
+  const rows = [min
+    ? `{"id": null, "action": "new", "problem": "...", "grounds": "...",\n   "replacement": {"target": "바꿀 부분 인용", "text": "대체 문안"}}`
+    : `{"id": null, "action": "new", "problem": "...", "grounds": "...", "criterion": "Q1",\n`
     + `   "replacement": {"target": "바꿀 부분 인용", "text": "대체 문안"}`
     + (rnd > 1 ? `, "scope": "changed", "reason": "(missed일 때만) 놓친 이유"}` : "}")];
   if (answering) {
@@ -481,6 +492,16 @@ const REVISE_JSON = `\`\`\`json
 ], "edits": [
   {"target": "현재 초안에서 바꿀 원문 구간", "text": "그 자리에 들어갈 새 문안"}
 ], "full_rewrite": false, "questions": []}
+\`\`\`
+`;
+
+const REVISE_JSON_MIN = `\`\`\`json
+{"responses": [
+  {"id": "P1", "reply": "accept"},
+  {"id": "P2", "reply": "rebut", "grounds": "..."}
+], "edits": [
+  {"target": "현재 초안에서 바꿀 원문 구간", "text": "그 자리에 들어갈 새 문안"}
+], "full_rewrite": false}
 \`\`\`
 `;
 
@@ -619,20 +640,22 @@ async function stepR1(st, d) {
 }
 
 async function stepDraft(st, d) {
-  const x = st.author, y = OTHER[st.author];
-  const prompt = header(st, x) + "\n[2단계: 통합 초안]\n너는 작성자다. 아래 두 독립 답변을 대등하게 검토해 "
-    + "하나의 통합 초안을 써라.\n"
-    + "초안 첫머리에 '## 판단 기준' 절을 두고 양측 판단 기준을 합친 목록을 적어라. "
-    + "기준을 빼거나 합쳤다면 그 이유를 함께 적어라.\n본문에는 초안만 써라. " + QUESTIONS_RULE + "\n"
+  const x = st.author, y = OTHER[st.author], min = isMin(st);
+  const prompt = header(st, x) + "\n[2단계: 통합 초안]\n너는 작성자다. "
+    + (min ? "아래 두 독립 답변을 검토해 " : "아래 두 독립 답변을 대등하게 검토해 ")
+    + "하나의 통합 초안을 써라.\n" + goal(st)
+    + (min ? "본문에는 초안만 써라.\n\n"
+      : "초안 첫머리에 '## 판단 기준' 절을 두고 양측 판단 기준을 합친 목록을 적어라. "
+      + "기준을 빼거나 합쳤다면 그 이유를 함께 적어라.\n본문에는 초안만 써라. " + QUESTIONS_RULE + "\n")
     + `[너의 독립 답변]\n${st.r1[x]}\n\n[너의 판단 기준]\n${bullets(st.criteria[x])}\n`
     + `[${NAMES[y]}의 독립 답변]\n${st.r1[y]}\n\n`
     + `[${NAMES[y]}의 판단 기준]\n${bullets(st.criteria[y])}`
-    + JSON_TAIL + '```json\n{"questions": []}\n```\n';
+    + (min ? "" : JSON_TAIL + '```json\n{"questions": []}\n```\n');
   const validate = (body, data) => {
     if (!body) throw new BodyError("본문(초안)이 비어 있습니다");
-    return [body, parseQuestions(data)];
+    return [body, min ? [] : parseQuestions(data)];
   };
-  const [draft, qs] = await callStep(st, d, x, "draft", prompt, true, validate);
+  const [draft, qs] = await callStep(st, d, x, "draft", prompt, !min, validate);
   st.draft = draft;
   [st.draft_version, st.round, st.pending_step] = [1, 1, "review"];
   appendLog(d, `\n## 초안 v1 · ${NAMES[x]}\n\n${st.draft}` + addQuestions(st, qs, 1));
@@ -641,7 +664,7 @@ async function stepDraft(st, d) {
 
 async function stepReview(st, d) {
   const x = st.author, y = OTHER[st.author];
-  const rnd = st.round, cap = newCap(st);
+  const rnd = st.round, cap = newCap(st), min = isMin(st);
   const awaiting = Object.entries(st.points).filter(([, p]) => ["accepted", "rebutted"].includes(p.status)).map(([pid]) => pid);
 
   // 라운드마다 같은 부분(header, 독립 답변, 판단 기준)을 앞에 둬 접두부 캐시가 맞게 한다
@@ -651,16 +674,18 @@ async function stepReview(st, d) {
     + `${ownR1}\n[너의 판단 기준]\n${bullets(st.criteria[y])}`
     + `\n[${NAMES[x]}의 판단 기준]\n${bullets(st.criteria[x])}`
     + `\n[검토 · 라운드 ${rnd}/${st.max_rounds}]\n너는 검토자다. `
-    + `작성자 ${NAMES[x]}가 쓴 초안을 판단 기준에 비춰 검토하라.\n`
+    + `작성자 ${NAMES[x]}가 쓴 초안을 판단 기준에 비춰 검토하라.\n` + goal(st)
     + `\n[현재 초안 v${st.draft_version}]\n${st.draft}\n`;
   if (rnd === 1) {
-    s += "\n초안의 판단 기준 처리(제외·병합)에 이의가 있으면 그것도 지적으로 올려라.\n"
-      + "초안 전체를 끝까지 검토하고, 결론에 영향이 큰 순서로 지적하라. 같은 원인의 지적은 하나로 묶어라.\n";
+    if (!min) {
+      s += "\n초안의 판단 기준 처리(제외·병합)에 이의가 있으면 그것도 지적으로 올려라.\n"
+        + "초안 전체를 끝까지 검토하고, 결론에 영향이 큰 순서로 지적하라. 같은 원인의 지적은 하나로 묶어라.\n";
+    }
   } else {
     const ch = changedSections(st.prev_draft, st.draft);
     s += `\n[직전 수정(v${st.draft_version - 1} → v${st.draft_version})에서 바뀐 절]\n` + (ch.length ? bullets(ch) : "- 없음\n")
-      + "새 지적은 바뀐 부분이나 그 영향에 대해서만 낸다(scope: changed). "
-      + "원래 있던 내용을 앞서 놓쳤거나 개수 상한 때문에 미룬 지적이면 scope: missed와 그 이유(reason)를 적어라.\n";
+      + (min ? "" : "새 지적은 바뀐 부분이나 그 영향에 대해서만 낸다(scope: changed). "
+        + "원래 있던 내용을 앞서 놓쳤거나 개수 상한 때문에 미룬 지적이면 scope: missed와 그 이유(reason)를 적어라.\n");
   }
   if (awaiting.length) {
     s += "\n[응답할 지적] 아래 지적마다 정확히 한 번씩 응답하라.\n";
@@ -676,13 +701,13 @@ async function stepReview(st, d) {
     s += `- ${NAMES[x]}가 수용한 지적: 원래 문제가 해소됐으면 confirm, 남았으면 keep(근거 필수). 해소 뒤 남은 별개 문제는 새 지적으로 내라\n`
       + `- ${NAMES[x]}가 반박한 지적: 반박을 받아들이면 withdraw(어떤 근거로 철회하는지 필수), `
       + "아니면 keep(재반박 필수)\n";
-    if (awaiting.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
+    if (!min && awaiting.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
   }
-  s += "\n" + (rnd >= st.max_rounds
+  s += "\n" + (min ? endRule(st) : (rnd >= st.max_rounds
     ? "이번이 마지막 라운드다. 승인을 막을 만한 문제가 있을 때만 새 지적을 내라. 추가 수정은 없으며, 지적이 남으면 합의 실패로 끝난다. "
     : "")
-    + `새 지적은 최대 ${cap}개. 합의에 필요한 범위 안의 문제만 새 지적으로 내고, criterion에 요구사항 번호(없으면 사용자 요청 구절)를 적어라.\n`;
-  s += JSON_TAIL + reviewJson(rnd, awaiting.length > 0);
+    + `새 지적은 최대 ${cap}개. 합의에 필요한 범위 안의 문제만 새 지적으로 내고, criterion에 요구사항 번호(없으면 사용자 요청 구절)를 적어라.\n`);
+  s += JSON_TAIL + reviewJson(rnd, awaiting.length > 0, min);
 
   const validate = (body, data) => {
     const nw = structuredClone(st);
@@ -699,7 +724,7 @@ async function stepReview(st, d) {
         const problem = needStr(p, "problem", where), grounds = needStr(p, "grounds", where);
         const rep = p.replacement;
         let scope = null, scopeReason = "";
-        if (rnd > 1) {
+        if (rnd > 1 && !min) {
           scope = p.scope;
           if (!["changed", "missed"].includes(scope)) throw new FormatError(`${where}: scope는 changed 또는 missed여야 합니다`);
           if (scope === "missed") scopeReason = needStr(p, "reason", where);
@@ -736,7 +761,7 @@ async function stepReview(st, d) {
         cur.status = "open";
       }
     });
-    if (added > cap) throw new FormatError(`새 지적은 최대 ${cap}개입니다 (${added}개)`);
+    if (!min && added > cap) throw new FormatError(`새 지적은 최대 ${cap}개입니다 (${added}개)`);
     const missing = awaiting.filter((pid) => !seen.has(pid));
     if (missing.length) throw new FormatError(`응답하지 않은 지적: ${missing.join(", ")}`);
     return nw;
@@ -773,26 +798,34 @@ async function stepReview(st, d) {
 
 async function stepRevise(st, d) {
   const x = st.author, y = OTHER[st.author];
-  const rnd = st.round;
+  const rnd = st.round, min = isMin(st);
   const opens = Object.entries(st.points).filter(([, p]) => p.status === "open").map(([pid]) => pid);
 
   let s = header(st, x) + `\n[수정 · 라운드 ${rnd}/${st.max_rounds}]\n너는 작성자다. `
-    + `검토자 ${NAMES[y]}의 지적에 응답하고 초안을 고쳐라.\n`
+    + `검토자 ${NAMES[y]}의 지적에 응답하고 초안을 고쳐라.\n` + goal(st)
     + `\n[현재 초안 v${st.draft_version}]\n${st.draft}\n`
     + "\n[응답할 지적] 아래 지적마다 정확히 한 번씩 응답하라.\n";
   for (const pid of opens) {
     const p = st.points[pid], h = lastBy(p, y);
     s += pointText(pid, p, priorHistory(p) + (h.action === "keep" ? `  ${NAMES[y]}의 최신 의견: ${h.text}\n` : ""));
   }
-  if (opens.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
-  s += "- 수용(accept): 초안에 반영한다. 지적(또는 대체 문안)대로 반영했으면 applied=as_is, "
-    + "고쳐서 반영했으면 applied=modified와 이유(reason)\n"
-    + "- 반박(rebut): 반영하지 않고 근거(grounds)를 적는다. 범위 밖이거나 과한 요구는 근거를 들어 반박하라\n"
-    + "초안 전체를 다시 쓰지 말고 바꿀 부분만 edits로 내라. edits는 순서대로 적용되며, target은 적용 시점 초안에 한 번만 나오는 "
-    + "원문 구간(그대로 복사), text는 그 자리의 새 문안이다. "
-    + "관련 문장만 고치거나 줄여 필요한 내용을 반영하라. 본문에는 지적별 응답 설명만 짧게 써라.\n"
-    + "구조가 크게 바뀌어 edits로 나타내기 어려울 때만 full_rewrite를 true로 하고 본문에 수정된 초안 전체를 써라.\n"
-    + QUESTIONS_RULE + JSON_TAIL + REVISE_JSON;
+  if (min) {
+    s += "- 수용(accept): 초안에 반영한다.\n- 반박(rebut): 반영하지 않고 근거(grounds)를 적는다.\n"
+      + "초안 전체를 다시 쓰지 말고 바꿀 부분만 edits로 내라. edits는 순서대로 적용되며, target은 적용 시점 초안에 한 번만 나오는 "
+      + "원문 구간(그대로 복사), text는 그 자리의 새 문안이다.\n"
+      + "구조가 크게 바뀌어 edits로 나타내기 어려울 때만 full_rewrite를 true로 하고 본문에 수정된 초안 전체를 써라.\n"
+      + endRule(st) + JSON_TAIL + REVISE_JSON_MIN;
+  } else {
+    if (opens.some((pid) => priorHistory(st.points[pid]))) s += HISTORY_RULE;
+    s += "- 수용(accept): 초안에 반영한다. 지적(또는 대체 문안)대로 반영했으면 applied=as_is, "
+      + "고쳐서 반영했으면 applied=modified와 이유(reason)\n"
+      + "- 반박(rebut): 반영하지 않고 근거(grounds)를 적는다. 범위 밖이거나 과한 요구는 근거를 들어 반박하라\n"
+      + "초안 전체를 다시 쓰지 말고 바꿀 부분만 edits로 내라. edits는 순서대로 적용되며, target은 적용 시점 초안에 한 번만 나오는 "
+      + "원문 구간(그대로 복사), text는 그 자리의 새 문안이다. "
+      + "관련 문장만 고치거나 줄여 필요한 내용을 반영하라. 본문에는 지적별 응답 설명만 짧게 써라.\n"
+      + "구조가 크게 바뀌어 edits로 나타내기 어려울 때만 full_rewrite를 true로 하고 본문에 수정된 초안 전체를 써라.\n"
+      + QUESTIONS_RULE + JSON_TAIL + REVISE_JSON;
+  }
 
   let qlog = "";
   const validate = (body, data) => {
@@ -808,7 +841,10 @@ async function stepRevise(st, d) {
       if (cur == null || cur.status !== "open") throw new FormatError(`${pid}: 응답할 차례인 지적이 아닙니다`);
       if (seen.has(pid)) throw new FormatError(`${pid}: 두 번 응답했습니다`);
       seen.add(pid);
-      if (r.reply === "accept") {
+      if (r.reply === "accept" && min) {
+        [cur.status, cur.applied, cur.clash] = ["accepted", null, 0];
+        cur.history.push({ round: rnd, who: x, action: "accept", text: "" });
+      } else if (r.reply === "accept") {
         const applied = r.applied;
         if (!["as_is", "modified"].includes(applied)) throw new FormatError(`${pid}: applied는 as_is 또는 modified여야 합니다`);
         const text = applied === "modified" ? needStr(r, "reason", pid) : "";
@@ -825,7 +861,7 @@ async function stepRevise(st, d) {
     const missing = opens.filter((pid) => !seen.has(pid));
     if (missing.length) throw new FormatError(`응답하지 않은 지적: ${missing.join(", ")}`);
     const draft = data.full_rewrite === true ? body : applyEdits(st.draft, data.edits);
-    qlog = addQuestions(nw, parseQuestions(data), rnd);
+    if (!min) qlog = addQuestions(nw, parseQuestions(data), rnd);
     nw.prev_draft = st.draft;   // 다음 검토에서 바뀐 절을 알려 주기 위해
     nw.draft = draft;
     nw.draft_version += 1;
@@ -972,13 +1008,15 @@ const STEPS = { r1: stepR1, draft: stepDraft, review: stepReview, revise: stepRe
 
 function fakeAuto(st, tag, who, attempt) {
   // --dry-run 용 가짜 응답. scenario로 합의·교착·최대 라운드·형식 오류·호출 실패를 만든다
-  const sc = st.scenario, rnd = st.round, pts = st.points;
+  // prompt_variant min이면 초안에 JSON을 붙이지 않고 수용에 applied를 넣지 않는다(min 프롬프트의 형식)
+  const sc = st.scenario, rnd = st.round, pts = st.points, min = isMin(st);
   if (tag === "r1") {
     const crit = { criteria: [`${NAMES[who]} 기준`, "비용"] };
     return `(${NAMES[who]}) 독립 답변\n\n\`\`\`json\n${JSON.stringify(crit)}\n\`\`\``;
   }
   if (tag === "draft") {
     const questions = sc === "question" ? ["가짜 작성자 질문"] : [];
+    if (min) return `## 판단 기준\n- 비용\n\n(${NAMES[who]}) 통합 초안 v1`;
     return `## 판단 기준\n- 비용\n\n(${NAMES[who]}) 통합 초안 v1\n\n\`\`\`json\n${JSON.stringify({ questions })}\n\`\`\``;
   }
   if (tag === "clean") return `## 판단 기준\n- 비용\n\n(${NAMES[who]}) 정리본`;
@@ -997,8 +1035,11 @@ function fakeAuto(st, tag, who, attempt) {
       out.push({ id: null, action: "new", problem: "늦게 나온 문제", grounds: "가짜 근거", criterion: "비용",
         ...(attempt > 1 ? { scope: "missed", reason: "가짜 놓친 이유" } : {}) });
     }
+    if (sc === "flood" && rnd === 2) {   // 라운드 2 상한(2개)을 넘는 새 지적, scope 없음
+      out = out.concat([1, 2, 3].map((i) => ({ id: null, action: "new", problem: `늦은 문제 ${i}`, grounds: "가짜 근거" })));
+    }
     if (rnd === 1) {
-      const n = ["stall", "maxround"].includes(sc) ? 1 : 2;
+      const n = ["stall", "maxround"].includes(sc) ? 1 : sc === "flood" ? 6 : 2;
       out = out.concat(Array.from({ length: n }, (_, i) =>
         ({ id: null, action: "new", problem: `가짜 문제 ${i + 1}`, grounds: "가짜 근거", criterion: "비용" })));
     }
@@ -1007,6 +1048,7 @@ function fakeAuto(st, tag, who, attempt) {
   const rs = [], v = st.draft_version;
   Object.entries(pts).filter(([, p]) => p.status === "open").forEach(([pid], i) => {
     if (sc === "stall" || (sc !== "maxround" && i % 2 === 1)) rs.push({ id: pid, reply: "rebut", grounds: "가짜 반박" });
+    else if (min) rs.push({ id: pid, reply: "accept" });
     else if (sc === "maxround") rs.push({ id: pid, reply: "accept", applied: "modified", reason: "가짜 사유" });
     else rs.push({ id: pid, reply: "accept", applied: "as_is" });
   });
@@ -1020,10 +1062,10 @@ function fakeAuto(st, tag, who, attempt) {
   return `지적별 응답 설명\n\n\`\`\`json\n${JSON.stringify({ responses: rs, edits })}\n\`\`\``;
 }
 
-// wording·converge는 수동 모드 전용, late_point·patch_miss·question은 자동 모드 전용. format_halt는 수동 모드에서 누락 처리가 된다.
-// 비교 모드는 callfail만 쓰고 나머지는 보통 답변이 된다
+// wording·converge는 수동 모드 전용, late_point·patch_miss·question·flood는 자동 모드 전용(flood는 새 지적 상한을 넘긴다).
+// format_halt는 수동 모드에서 누락 처리가 된다. 비교 모드는 callfail만 쓰고 나머지는 보통 답변이 된다
 const SCENARIOS = ["agree", "stall", "maxround", "format", "format_halt", "callfail", "wording", "converge",
-  "late_point", "patch_miss", "question"];
+  "late_point", "patch_miss", "question", "flood"];
 
 function nextAuthor() {
   // 토의마다 첫 작성자를 번갈아 정한다 (직전 자동 모드 토의의 반대쪽)
@@ -2398,6 +2440,8 @@ async function cmdStart(a) {
   const via = spec.via ?? null;
   const reviewR1 = spec.review_r1 ?? "full";
   if (!["full", "criteria"].includes(reviewR1)) die(`spec의 review_r1은 "full" 또는 "criteria"여야 합니다`);
+  const promptVariant = spec.prompt_variant ?? null;
+  if (promptVariant !== null && !["r", "min"].includes(promptVariant)) die(`spec의 prompt_variant는 "r" 또는 "min"이어야 합니다`);
   const fixedDir = spec.fixed_empty_dir ?? false;
   if (typeof fixedDir !== "boolean") die("spec의 fixed_empty_dir은 true 또는 false여야 합니다");
   const usage = spec.usage ?? false;
@@ -2490,6 +2534,7 @@ async function cmdStart(a) {
       points: {}, next_point: 1, result: null, fail_reason: "",
       clean_final: spec.clean_final ?? true,   // 합의 뒤 토의 경과 표현을 뺀 정리본을 만든다
       review_r1: reviewR1,
+      ...(promptVariant ? { prompt_variant: promptVariant } : {}),
       ...(fixedDir ? { fixed_empty_dir: true } : {}),
       ...(usage ? { usage: true } : {}),
     };
