@@ -1085,7 +1085,7 @@ function nextAuthor() {
 
 
 // ── 수동 모드 (docs/manual-mode-flow.md) ────────────────────────────
-const J_STEP_KO = { r1: "R1 독립 답변", r2: "R2 쟁점표 확인", round: "쟁점 공방", final_review: "최종안 검토" };
+const J_STEP_KO = { r1: "R1 입장 발표", r2: "R2 쟁점표 확인", round: "쟁점 공방", final_review: "최종안 검토" };
 const PHASE_KO = { draft: "쟁점표 초안", baseline: "쟁점표 확정", discussion: "쟁점 공방", final: "최종안", done: "종료" };
 const KIND_KO = { issue: "쟁점", agree_candidate: "합의 후보", one_sided: "한쪽 항목" };
 const ITEM_KO = {
@@ -1378,7 +1378,9 @@ function tableText(st, { forAI = false } = {}) {
 // ── 수동 모드: AI 단계 ───────────────────────────────────────────────
 async function jstepR1(st, d) {
   const prompt = Object.fromEntries(WHO.map((w) => [w,
-    header(st, w) + "\n[1단계: 독립 답변]\n상대 답을 보지 않은 상태에서 너의 답을 근거와 함께 제시하라.\n"]));
+    header(st, w) + "\n[1라운드: 입장 발표]\n토의에 앞서 각자의 입장을 밝히는 시간이다. 상대 답은 아직 볼 수 없으니 예상해서 반박하지 마라.\n"
+    + "맨 앞에 전체 결론을 두 문장으로 써라. 이어서 요구사항마다(없으면 핵심 질문마다) 입장 한 문장, 핵심 근거, "
+    + "확신이 낮거나 입장이 바뀔 수 있는 조건을 써라. 자세한 설명은 그 뒤에 붙여라.\n"]));
   st.r1 = await both(WHO.map((w) => callStep(st, d, w, "r1", prompt[w], false, (body) => body)));
   for (const w of WHO) appendLog(d, `\n## R1 · ${NAMES[w]}\n\n${st.r1[w]}`);
   [st.round, st.pending_step] = [1, "r2"];
@@ -1871,8 +1873,8 @@ function finalTodos(st) {
 }
 
 function roundGroundsText(st) {
-  // 직전 공방 라운드에 다룬 쟁점의 근거. 진행자가 라운드 결과에 옮긴다. 유지한 입장의 근거는 앞 라운드에 있을 수 있어 모두 보인다
-  if (st.round < 3 || st.status === "done" || st.final.draft) return "";
+  // 직전 라운드(R2부터)에 다룬 항목의 근거. R1은 항목이 아직 없다. 진행자가 라운드 결과에 옮긴다. 유지한 입장의 근거는 앞 라운드에 있을 수 있어 모두 보인다
+  if (st.round < 2 || st.status === "done" || st.final.draft) return "";
   return Object.entries(st.items)
     .filter(([, it]) => it.status !== "excluded" && it.grounds?.some((g) => g.by !== "user" && g.id.endsWith(`-R${st.round}`)))
     .map(([iid, it]) => `- ${iid}\n` + groundLines(it, "  ").join("\n")).join("\n");
