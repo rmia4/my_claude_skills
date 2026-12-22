@@ -1548,7 +1548,7 @@ async function jstepR2(st, d) {
 }
 
 function roundGroundsLog(st, rnd) {
-  // 이번 라운드에 저장한 근거. log.md에만 남기고 상태 출력에는 넣지 않는다
+  // 이번 라운드에 저장한 근거를 log.md에 남긴다
   const rows = Object.values(st.items).flatMap((it) => it.grounds.filter((g) => g.by !== "user" && g.id.endsWith(`-R${rnd}`)))
     .map((g) => `- ${g.id} (${g.how}): ${g.text}\n`);
   return rows.length ? `\n### R${rnd} 근거\n` + rows.join("") : "";
@@ -1870,9 +1870,18 @@ function finalTodos(st) {
     .map(([r]) => `${r.id} 요구사항에 이어진 항목이 없습니다 (다룬 항목이 있으면 edit op tag, 없으면 사용자에게 알림)`));
 }
 
-function printManual(d, st) {
+function roundGroundsText(st) {
+  // 직전 공방 라운드에 다룬 쟁점의 근거. 진행자가 라운드 결과에 옮긴다. 유지한 입장의 근거는 앞 라운드에 있을 수 있어 모두 보인다
+  if (st.round < 3 || st.status === "done" || st.final.draft) return "";
+  return Object.entries(st.items)
+    .filter(([, it]) => it.status !== "excluded" && it.grounds?.some((g) => g.by !== "user" && g.id.endsWith(`-R${st.round}`)))
+    .map(([iid, it]) => `- ${iid}\n` + groundLines(it, "  ").join("\n")).join("\n");
+}
+
+function printManual(d, st, withGrounds = true) {
   const name = path.basename(d);
   print(`토의: ${name}  (수동 모드 · 라운드 ${st.round}/${st.max_rounds} · ${PHASE_KO[st.phase]} 단계)`);
+  print(`주제: ${st.topic.split("\n")[0]}`);
   if (st.status === "halted") {
     print(`상태: 중단 · ${J_STEP_KO[st.pending_step]} 단계 · 사유: ${st.halt_reason}`);
     print(`재개: node discussion.mjs next ${name} --mode manual`);
@@ -1887,6 +1896,8 @@ function printManual(d, st) {
   }
   if (st.last_summary?.length) print("\n[직전 AI 단계 처리]\n" + st.last_summary.join("\n"));
   print("\n[쟁점표]\n" + tableText(st));
+  const gs = withGrounds ? roundGroundsText(st) : "";
+  if (gs) print("\n[이번 라운드 쟁점의 근거]\n" + gs);
   const ms = st.missing_issues.filter((m) => !m.handled);
   if (ms.length) {
     print("\n[반영 대기 중인 빠진 쟁점 제안]");
@@ -2019,7 +2030,7 @@ function getItem(st, iid, statuses = null) {
 function commit(d, st, log) {
   appendLog(d, log);
   save(d, st);
-  printManual(d, st);
+  printManual(d, st, false);   // 근거는 AI 단계 뒤와 show에서만 보인다
 }
 
 function resetFinal(st) {
