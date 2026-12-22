@@ -1094,7 +1094,7 @@ const ITEM_KO = {
 };
 const ONE_SIDED = ["agree", "disagree", "insufficient", "irrelevant"];
 const UNRESOLVED = ["open", "stall_candidate", "wording_conflict"];
-const CHECKS = ["agreements", "user_decisions", "unresolved_listed", "requirements", "no_new_conclusions"];
+const CHECKS = ["agreements", "user_decisions", "unresolved_listed", "requirements", "grounds", "no_new_conclusions"];
 const PHASE_CMDS = {
   draft: ["edit", "next", "req", "end"],
   baseline: ["edit", "pick-wording", "next", "note", "req", "exclude", "final", "end"],
@@ -1106,8 +1106,8 @@ const PHASE_CMDS = {
 const CMD_USAGE = {
   edit: "edit {id} --file ops.json",
   next: "next {id}",
-  judge: 'judge {id} <항목> claude|codex  /  judge {id} <항목> --text "..."',
-  "judge-all": "judge-all {id} claude|codex",
+  judge: 'judge {id} <항목> claude|codex [--reason "..."]  /  judge {id} <항목> --text "..." [--reason "..."]',
+  "judge-all": 'judge-all {id} claude|codex [--reason "..."]',
   note: 'note {id} <항목|all> "..."',
   req: 'req {id} "..."',
   defer: "defer {id} <항목>",
@@ -1127,7 +1127,7 @@ const R2_JSON = `\`\`\`json
   {"id": "I1", "wording": "ok", "position": "...", "grounds": "...",
    "rebuttal": "(선택) 상대 독립 답변의 어떤 주장과 어떻게 다른지"},
   {"id": "I2", "wording": {"revise": "수정한 질문", "reason": "..."}, "position": "(선택) 수정안 기준 입장"},
-  {"id": "A1", "confirm": true, "note": "(선택) 동의하며 붙이는 전제·한정"},
+  {"id": "A1", "confirm": true, "reason": "...", "note": "(선택) 동의하며 붙이는 전제·한정"},
   {"id": "A2", "confirm": false, "reason": "..."},
   {"id": "S1", "response": "agree | disagree | insufficient | irrelevant", "reason": "...",
    "note": "(agree일 때 선택) 동의하며 붙이는 전제·한정"}
@@ -1138,12 +1138,14 @@ const R2_JSON = `\`\`\`json
 const FINAL_JSON = `\`\`\`json
 {"checks": {"agreements": "ok | problem", "user_decisions": "ok | problem",
             "unresolved_listed": "ok | problem", "requirements": "ok | problem",
-            "no_new_conclusions": "ok | problem"},
+            "grounds": "ok | problem", "no_new_conclusions": "ok | problem"},
  "points": [{"type": "wording | assembly | substance", "item": "I3", "problem": "...", "suggestion": "..."}]}
 \`\`\`
 `;
 const POINT_KO = { wording: "표현", assembly: "조립", substance: "실질" };
 const STANCE_KO = { hold: "유지", change: "변경", withdraw: "철회" };
+const GROUNDS_RULE = "- 근거(grounds, 합의 후보·한쪽 항목은 reason)는 그 결론의 이유로 최종 리포트에 옮겨진다. "
+  + "이것만 읽어도 알 수 있게 한두 문장으로 써라. 사실·수치에는 출처(파일 경로와 줄, URL)를 붙이고, 확인하지 못했으면 '추정'이라고 밝혀라.\n";
 
 function roundExample(st, who, rnd, ids) {
   // R3 이후 JSON 예시. 쟁점마다 실제로 써야 하는 필드만 넣는다
@@ -1151,7 +1153,8 @@ function roundExample(st, who, rnd, ids) {
   for (const iid of ids) {
     const it = st.items[iid], r = { id: iid };
     if (it.wording_changed_round === rnd - 1) r.prior_rebuttal_valid = true;
-    if (it.last_rebuttal[o]) Object.assign(r, { responds_to: "상대 지적의 요지", reply: "accept | counter", grounds: "..." });
+    if (it.last_rebuttal[o]) Object.assign(r, { responds_to: "상대 지적의 요지", reply: "accept | counter" });
+    r.grounds = "...";
     if (has(it.positions, who)) {
       Object.assign(r, { stance: "hold | change | withdraw", position: "(change일 때 필수, hold일 때 선택) 입장 문장 전체" });
     } else {
@@ -1176,6 +1179,7 @@ function newItem(kind, text, origin, owner = null) {
     keep_streak: { claude: 0, codex: 0 }, missing: { claude: 0, codex: 0 },
     stall_reason: null, user_note: null, resolution: null, reason: null,
     notes: {}, converge: null, reqs: [],
+    grounds: [],   // 결론의 근거 {id, by, how, text}. 최종 리포트는 여기 있는 것만 쓴다
   };
   if (owner) it.owner = owner;
   return it;
@@ -1202,6 +1206,13 @@ function addItem(st, prefix, item) {
   st.items[iid] = item;
   return iid;
 }
+
+function addGround(st, iid, by, round, how, text) {
+  // 근거를 낸 때 바로 남긴다. ID는 항목-낸 쪽-라운드(예: I2-Claude-R3). by는 claude·codex·user
+  if (text) st.items[iid].grounds.push({ id: `${iid}-${by === "user" ? "사용자" : NAMES[by]}-R${round}`, by, how, text });
+}
+
+const groundLines = (it, indent) => it.grounds.map((g) => `${indent}- ${g.id} (${g.how}): ${g.text.replaceAll("\n", " ")}`);
 
 function originOf(bys) {
   // 제안한 쪽들을 하나로. 양쪽이 섞이면 both
@@ -1396,14 +1407,14 @@ function parseR2Item(st, iid, r) {
     throw new FormatError(`${iid}: wording은 "ok" 또는 {"revise", "reason"} 객체여야 합니다`);
   }
   if (kind === "agree_candidate") {
-    if (r.confirm === true) return { confirm: true, note: optStr(r, "note") };
+    if (r.confirm === true) return { confirm: true, reason: needStr(r, "reason", iid), note: optStr(r, "note") };
     if (r.confirm === false) return { confirm: false, reason: needStr(r, "reason", iid) };
     throw new FormatError(`${iid}: confirm은 true 또는 false여야 합니다`);
   }
   const resp = r.response;
   if (!ONE_SIDED.includes(resp)) throw new FormatError(`${iid}: response는 ${ONE_SIDED.join(" / ")} 중 하나여야 합니다`);
   return {
-    response: resp, reason: resp === "agree" ? optStr(r, "reason") : needStr(r, "reason", iid),
+    response: resp, reason: needStr(r, "reason", iid),
     note: resp === "agree" ? optStr(r, "note") : "",
   };
 }
@@ -1429,11 +1440,12 @@ async function jstepR2(st, d) {
       + `${NAMES[o]} 독립 답변과 다른 점(rebuttal: 상대의 어떤 주장과 어떻게 다른지)을 적어라. `
       + "다른 점이 없으면 rebuttal은 비워 둔다. "
       + "표현이 부정확하면 wording에 수정한 질문(revise)과 이유(reason)를 적어라. 이때 입장은 선택이다.\n"
-      + "- 합의 후보: 실제로 같은 의견이면 confirm을 true로, 아니면 false와 이유(reason)를 적어라. "
+      + "- 합의 후보: 실제로 같은 의견이면 confirm을 true로, 아니면 false로 하고, 어느 쪽이든 이유(reason)를 적어라. "
       + "동의하되 전제나 한정을 붙인다면 note에 적어라.\n"
       + `- ${NAMES[o]}만 다룬 항목: agree(동의) / disagree(반대) / insufficient(근거 부족) / `
-      + "irrelevant(주제와 무관) 중 하나로 분류하라. agree가 아니면 reason이 필요하다. "
+      + "irrelevant(주제와 무관) 중 하나로 분류하고 이유(reason)를 적어라. "
       + "agree에 전제나 한정을 붙인다면 note에 적어라.\n"
+      + GROUNDS_RULE
       + "- 쟁점표에 빠진 쟁점이 있으면 missing_issues에 질문과 이유를 적어라.\n"
       + "응답하라고 한 항목 ID마다 정확히 한 번씩 응답하라. 본문에는 너의 논증을 자유롭게 써라.\n"
       + JSON_TAIL + R2_JSON;
@@ -1462,7 +1474,10 @@ async function jstepR2(st, d) {
           it.missing[w] += 1;
           continue;
         }
-        if (x.position) it.positions[w] = { text: x.position, grounds: x.grounds, stance: null, round: 2 };
+        if (x.position) {
+          it.positions[w] = { text: x.position, grounds: x.grounds, stance: null, round: 2 };
+          addGround(st, iid, w, 2, "첫 입장", x.grounds);
+        }
         if (x.rebuttal) it.last_rebuttal[w] = x.rebuttal;
         if (x.wording !== "ok") it.wording_proposals[w] = x.wording;
       }
@@ -1475,6 +1490,7 @@ async function jstepR2(st, d) {
       }
     } else if (it.kind === "agree_candidate") {
       const objs = WHO.filter((w) => !(r[w] && r[w].confirm));
+      for (const w of WHO) if (r[w]) addGround(st, iid, w, 2, r[w].confirm ? "동의" : "이의", r[w].reason);
       if (!objs.length) {
         it.status = "agreed";
         it.resolution = { by: "agreement", text: it.text, round: 2 };
@@ -1499,19 +1515,21 @@ async function jstepR2(st, d) {
           it.reason = `${NAMES[w]} 응답 누락`;
         } else {
           [it.last_rebuttal[w], it.reason] = [x.reason, `${NAMES[w]} 반대: ${x.reason}`];
+          addGround(st, iid, w, 2, "반대", x.reason);
         }
         log += `- ${iid}: 한쪽 항목 → 쟁점 (${it.reason})\n`;
         continue;
       }
-      it.reason = x.reason || null;
       if (x.response === "agree") {
+        addGround(st, iid, w, 2, "동의", x.reason);
         it.status = "agreed";
         it.resolution = { by: "agreement", text: it.text, round: 2 };
         if (x.note) it.notes = { [w]: x.note };
       } else {
+        it.reason = x.reason;
         it.status = x.response === "insufficient" ? "unverified" : "excluded";
       }
-      log += `- ${iid}: ${NAMES[w]} ${x.response} → ${ITEM_KO[it.status]}` + (x.reason ? ` (사유: ${x.reason})` : "") + "\n";
+      log += `- ${iid}: ${NAMES[w]} ${x.response} → ${ITEM_KO[it.status]} (사유: ${x.reason})\n`;
     }
   }
   for (const w of WHO) {
@@ -1522,11 +1540,18 @@ async function jstepR2(st, d) {
       log += `- ${mid} 빠진 쟁점 제안 (${NAMES[w]}): ${m.question} / 이유: ${m.reason}\n`;
     }
   }
-  appendLog(d, log);
+  appendLog(d, log + roundGroundsLog(st, 2));
   const mark = "### R2 처리\n";
   st.last_summary = log.slice(log.indexOf(mark) + mark.length).trimEnd().split("\n");
   [st.round, st.phase, st.pending_step] = [2, "baseline", "round"];
   return st;
+}
+
+function roundGroundsLog(st, rnd) {
+  // 이번 라운드에 저장한 근거. log.md에만 남기고 상태 출력에는 넣지 않는다
+  const rows = Object.values(st.items).flatMap((it) => it.grounds.filter((g) => g.by !== "user" && g.id.endsWith(`-R${rnd}`)))
+    .map((g) => `- ${g.id} (${g.how}): ${g.text}\n`);
+  return rows.length ? `\n### R${rnd} 근거\n` + rows.join("") : "";
 }
 
 function parseRoundItem(st, who, rnd) {
@@ -1542,9 +1567,9 @@ function parseRoundItem(st, who, rnd) {
     out.reply = null;
     if (it.last_rebuttal[o]) {
       if (!["accept", "counter"].includes(r.reply)) throw new FormatError(`${iid}: reply는 accept 또는 counter여야 합니다`);
-      const respondsTo = needStr(r, "responds_to", iid);
-      Object.assign(out, { responds_to: respondsTo, reply: r.reply, grounds: needStr(r, "grounds", iid) });
+      Object.assign(out, { responds_to: needStr(r, "responds_to", iid), reply: r.reply });
     }
+    out.grounds = needStr(r, "grounds", iid);   // 새로 추가된 쟁점처럼 상대 지적이 없어도 근거는 늘 받는다
     const stance = r.stance;
     if (!has(STANCE_KO, stance)) throw new FormatError(`${iid}: stance는 ${Object.keys(STANCE_KO).join(" / ")} 중 하나여야 합니다`);
     if (stance === "hold" && !has(it.positions, who)) {
@@ -1588,7 +1613,8 @@ async function jstepRound(st, d) {
     }
     if (st.note_all) s += `\n[사용자 의견 — 모든 쟁점에 반영]\n${st.note_all}\n`;
     s += `\n- ${NAMES[o]}가 지적한 차이가 있으면 responds_to(어떤 지적에 답하는지 요지), `
-      + "reply(accept: 그 지적을 받아들임 / counter: 받아들이지 않음), grounds(근거)를 적어라.\n"
+      + "reply(accept: 그 지적을 받아들임 / counter: 받아들이지 않음)를 적어라.\n"
+      + "- grounds: 이번 응답(유지·변경·철회)의 근거. 모든 쟁점에 적어라.\n" + GROUNDS_RULE
       + "- stance: hold(주장 내용 유지. 표현만 다듬었으면 다듬은 문장 전체를 position에 적는다) / "
       + "change(주장 내용을 바꿈. position에 새 입장 전체) / withdraw(철회: 위에 보인 상대 현재 입장을 받아들임. "
       + "받아들이며 붙이는 전제·한정이 있으면 note에 적는다). 입장이 아직 없으면 change로 입장을 적어라.\n"
@@ -1626,6 +1652,7 @@ async function jstepRound(st, d) {
         it.missing[w] += 1;
         continue;
       }
+      addGround(st, iid, w, rnd, STANCE_KO[x.stance], x.grounds);
       if (x.stance === "change") {
         it.positions[w] = { text: x.position, stance: "change", round: rnd };
         it.keep_streak[w] = 0;
@@ -1696,7 +1723,7 @@ async function jstepRound(st, d) {
   } else {
     [st.phase, st.pending_step] = ["discussion", "round"];
   }
-  appendLog(d, log);
+  appendLog(d, log + roundGroundsLog(st, rnd));
   const mark = `### 라운드 ${rnd} 처리\n`;
   st.last_summary = log.slice(log.indexOf(mark) + mark.length).trim().split("\n");
   return st;
@@ -1705,23 +1732,26 @@ async function jstepRound(st, d) {
 async function jstepFinal(st, d) {
   const v = st.final.version;
   const prompt = Object.fromEntries(WHO.map((w) => [w, header(st, w) + "\n[최종안 검토]\n" + NO_CODE(st)
-    + "진행자가 토의 결과로 최종안을 조립했다. "
-    + "진행자는 조립만 하고 새 결론을 더하지 않아야 한다.\n"
+    + "진행자가 토의 기록으로 최종안(리포트)을 썼다. 토의를 보지 않은 사람도 읽을 수 있게 쉬운 말로 풀어 쓰되, "
+    + "뜻을 바꾸거나 새 결론을 더하지 않아야 한다. 제외된 항목은 쓰지 않는다.\n"
     + `\n[전체 쟁점표]\n${tableText(st, { forAI: true })}\n`
     + `\n[요구사항별 근거 항목]\n${reqCoverageText(st)}\n`
+    + `\n[결론별 근거 목록]\n${groundsText(st)}\n`
     + `\n[최종안 v${v}]\n${st.final.draft}\n\n`
-    + "판단 기준은 위 [전체 쟁점표], [요구사항별 근거 항목]뿐이다. "
-    + "기록에 없는 내용을 너의 의견으로 채우라고 요구하지 마라. 다음 다섯 가지를 확인하라.\n"
-    + "- agreements: 합의된 항목의 결론·단서가 기록 문장대로 반영됐는가\n"
-    + "- user_decisions: 사용자 판정이 기록 문장대로 반영됐는가\n"
+    + "판단 기준은 위 [전체 쟁점표], [요구사항별 근거 항목], [결론별 근거 목록]뿐이다. "
+    + "기록에 없는 내용을 너의 의견으로 채우라고 요구하지 마라. 다음 여섯 가지를 확인하라.\n"
+    + "- agreements: 합의된 항목의 결론·단서가 기록과 같은 뜻으로 반영됐는가(조건·수치 포함)\n"
+    + "- user_decisions: 사용자 판정이 기록과 같은 뜻으로 반영됐는가(조건·수치 포함)\n"
     + "- unresolved_listed: 보류·미확인 항목이 미해결·미확인으로 명시됐는가\n"
     + "- requirements: 요구사항마다 근거 항목의 결론이 최종안에 옮겨졌는가. "
     + "근거 항목이 없는 요구사항은 진행자가 답을 새로 쓰지 않고 '토의에서 다루지 않음'으로 명시했는가\n"
+    + "- grounds: 결론마다 붙은 근거가 그 번호의 기록과 뜻이 같고 그 결론을 실제로 뒷받침하는가. "
+    + "의견·추정을 사실처럼 쓰거나, 사용자가 밝히지 않은 판정 이유를 지어내지 않았는가\n"
     + "- no_new_conclusions: 토의에 없던 결론이 추가되지 않았는가\n"
     + "문제마다 points에 적고 type을 아래 셋 중 하나로 분류하라. "
     + "item에는 관련 항목 ID(요구사항 문제면 Q번호)를 적는다. 문제가 없으면 points를 빈 목록으로 둔다.\n"
     + "- wording(표현): 뜻은 토의 기록과 맞고 문장만 고치면 된다\n"
-    + "- assembly(조립): 최종안이 토의 기록과 다르게 옮기거나, 항목을 묶어 뜻을 바꾸거나, 결론을 더했다\n"
+    + "- assembly(조립): 최종안이 토의 기록과 다르게 옮기거나, 항목을 묶어 뜻을 바꾸거나, 결론을 더하거나, 결론에 맞지 않는 근거를 붙였다\n"
     + "- substance(실질): 최종안은 기록대로지만 토의 결론 자체에 문제가 있어 쟁점을 다시 논의해야 한다. "
     + "결론이 요구사항과 정면으로 어긋날 때가 여기에 든다. 요구사항을 더 잘 채울 수 있다는 의견만으로는 지적하지 않는다\n"
     + JSON_TAIL + FINAL_JSON]));
@@ -1793,6 +1823,43 @@ function manualBlockers(st) {
 function reqCoverageText(st) {
   return reqCoverage(st).map(([r, ids]) => `- ${r.id}: ${r.text} → ${ids.length ? ids.join(", ") : "근거 항목 없음"}`)
     .join("\n") || "(요구사항 없음)";
+}
+
+function userReason(it) {
+  return it.grounds.some((g) => g.by === "user") ? "" : "사용자가 판정 이유를 밝히지 않음";
+}
+
+function groundsText(st) {
+  const out = [];
+  for (const [iid, it] of Object.entries(st.items)) {
+    if (!["agreed", "user_decided"].includes(it.status)) continue;
+    out.push(`- ${iid}` + (it.status === "user_decided" && userReason(it) ? ` (${userReason(it)})` : ""));
+    out.push(...(it.grounds.length ? groundLines(it, "  ") : ["  - 기록된 근거 없음"]));
+  }
+  return out.join("\n") || "(없음)";
+}
+
+function reportErrors(st, text) {
+  /* 최종 리포트의 근거 표시를 기계적으로 검사한다: 없는 근거 번호, 근거 표시가 없는 결론.
+     근거가 결론에 맞는지 같은 의미 판단은 두 AI의 검토가 맡는다 */
+  const known = new Set(Object.values(st.items).filter((it) => it.status !== "excluded").flatMap((it) => it.grounds.map((g) => g.id)));
+  const re = /(?<![A-Za-z0-9])[IAS]\d+-(?:Claude|Codex|사용자)-R\d+/g;
+  const bad = [...new Set(text.match(re) ?? [])].filter((id) => !known.has(id));
+  const out = bad.length ? [`근거 목록에 없는 번호: ${bad.join(", ")}`] : [];
+  if (!Object.values(st.items).some((it) => ["agreed", "user_decided"].includes(it.status))) return out;
+  const body = text.split(/^## /m).find((x) => /^정한 내용[ \t]*\r?$/m.test(x.split("\n")[0]));
+  const rows = body ? body.split(/^### /m).slice(1) : [];
+  if (!rows.length) return [...out, "'## 정한 내용' 절에 결론마다 '### 질문' 제목이 있어야 합니다"];
+  const none = rows.filter((x) => !x.match(re) && !x.includes("기록된 근거 없음")).map((x) => x.split("\n")[0].trim());
+  return none.length ? [...out, `근거 번호도 '기록된 근거 없음'도 없는 결론: ${none.join(" / ")}`] : out;
+}
+
+function readReport(st, file) {
+  const text = readText(file).trim();
+  if (!text) die("최종안 파일이 비어 있습니다");
+  const errs = reportErrors(st, text);
+  if (errs.length) die("최종안의 근거 표시를 고쳐야 합니다:\n" + errs.map((e) => `  - ${e}\n`).join(""));
+  return text;
 }
 
 function finalTodos(st) {
@@ -1886,8 +1953,8 @@ function fakeManual(st, tag, who, attempt) {
         }
       } else if (it.kind === "agree_candidate") {
         nA += 1;
-        rows.push(nA === 1 ? { id: iid, confirm: true, note: `${NAMES[who]} 가짜 단서` }
-          : who === "claude" ? { id: iid, confirm: true }
+        rows.push(nA === 1 ? { id: iid, confirm: true, reason: "가짜 동의 이유", note: `${NAMES[who]} 가짜 단서` }
+          : who === "claude" ? { id: iid, confirm: true, reason: "가짜 동의 이유" }
             : { id: iid, confirm: false, reason: "가짜 이의" });
       } else if (it.owner !== who) {
         const resp = ONE_SIDED[nS % 4];
@@ -1908,9 +1975,9 @@ function fakeManual(st, tag, who, attempt) {
   }
   const rnd = st.round + 1, o = OTHER[who], rows = [];
   openIssues(st).forEach((iid, i) => {
-    const it = items[iid], r = { id: iid };
+    const it = items[iid], r = { id: iid, grounds: `${NAMES[who]} 가짜 근거 R${rnd}` };
     if (it.wording_changed_round === rnd - 1) r.prior_rebuttal_valid = true;
-    if (it.last_rebuttal[o]) Object.assign(r, { responds_to: "가짜 요지", reply: sc === "converge" ? "accept" : "counter", grounds: "가짜 근거" });
+    if (it.last_rebuttal[o]) Object.assign(r, { responds_to: "가짜 요지", reply: sc === "converge" ? "accept" : "counter" });
     if (!has(it.positions, who) || ["maxround", "converge"].includes(sc)) {
       r.stance = "change";
       r.position = `${NAMES[who]} 입장 R${rnd} (${iid})`;
@@ -2122,9 +2189,10 @@ function cmdJudge(a) {
   }
   it.status = "user_decided";
   it.resolution = { by: "user", who: a.who, text, round: st.round };
+  addGround(st, a.item, "user", st.round, "판정 이유", a.reason);
   resetFinal(st);
   commit(d, st, `\n## 사용자 판정 (R${st.round} 뒤)\n\n- ${a.item} → `
-    + (a.who ? `${NAMES[a.who]} 쪽` : `사용자 결론: ${a.text}`) + "\n");
+    + (a.who ? `${NAMES[a.who]} 쪽` : `사용자 결론: ${a.text}`) + "\n" + (a.reason ? `  - 이유: ${a.reason}\n` : ""));
 }
 
 function cmdJudgeAll(a) {
@@ -2137,8 +2205,9 @@ function cmdJudgeAll(a) {
     const it = st.items[iid];
     it.status = "user_decided";
     it.resolution = { by: "user", who: a.who, text: it.positions[a.who].text, round: st.round };
+    addGround(st, iid, "user", st.round, "판정 이유", a.reason);
   }
-  commit(d, st, `\n## 사용자 판정 (R${st.round} 뒤)\n\n- 남은 쟁점 전부(${ids.join(", ")}) → ${NAMES[a.who]} 쪽\n`);
+  commit(d, st, `\n## 사용자 판정 (R${st.round} 뒤)\n\n- 남은 쟁점 전부(${ids.join(", ")}) → ${NAMES[a.who]} 쪽\n` + (a.reason ? `  - 이유: ${a.reason}\n` : ""));
 }
 
 function cmdNote(a) {
@@ -2208,6 +2277,7 @@ function cmdReopen(a) {
   Object.assign(it, {
     kind: "issue", status: "open", stall_reason: null, resolution: null, reason: null, converge: null,
     keep_streak: { claude: 0, codex: 0 }, missing: { claude: 0, codex: 0 },
+    grounds: it.grounds.filter((g) => g.by !== "user"),   // 거둔 판정의 이유는 뺀다. AI 근거는 이어서 쓴다
   });
   resetFinal(st);
   [st.phase, st.pending_step] = ["discussion", "round"];
@@ -2217,8 +2287,7 @@ function cmdReopen(a) {
 
 async function cmdFinal(a) {
   const [d, st] = openJudge(a);
-  const text = readText(a.file).trim();
-  if (!text) die("최종안 파일이 비어 있습니다");
+  const text = readReport(st, a.file);
   const moved = deferUnresolved(st, "최종안 요청 시 미해결");
   const v = st.final.version + 1;
   st.final = { version: v, draft: text, reviews: {} };
@@ -2233,15 +2302,14 @@ async function cmdFinal(a) {
   await runPending(d, st);
 }
 
-function finalSkeleton(st) {
-  // 최종안 뼈대. 항목 상태별로 나누고 출처 ID를 붙인다. 진행자는 결론 절과 문장 연결만 채운다
-  let s = `# ${st.topic} — 최종안\n\n- 주제: ${st.topic}\n`
+function finalMaterial(st) {
+  // 최종 리포트의 재료. 항목 상태별로 결론·단서·근거 목록을 모은다. 진행자는 이것만 보고 리포트를 쓴다
+  let s = `# ${st.topic} — 최종 리포트 재료\n\n- 주제: ${st.topic}\n`
     + reqCoverage(st).map(([r, ids]) => `- 요구사항 ${r.id}: ${r.text} (근거 항목: ${ids.join(", ") || "없음 — 토의에서 다루지 않음"})\n`).join("")
-    + `- 진행: 라운드 ${st.round}/${st.max_rounds}까지\n\n## 결론\n\n`
-    + "<!-- 진행자: 아래 항목에서 ID를 붙여 옮긴다. 새 결론이나 항목을 묶는 분류 소제목을 쓰지 않는다 -->\n";
+    + `- 진행: 라운드 ${st.round}/${st.max_rounds}까지\n`;
   const pending = ["deferred", ...UNRESOLVED];
   const groups = [["합의", ["agreed"]], ["사용자 판정", ["user_decided"]],
-    ["미해결 (보류)", pending], ["미확인", ["unverified"]], ["제외", ["excluded"]]];
+    ["미해결 (보류)", pending], ["미확인", ["unverified"]]];
   for (const [title, statuses] of groups) {
     const rows = Object.entries(st.items).filter(([, it]) => statuses.includes(it.status));
     if (!rows.length) continue;
@@ -2260,6 +2328,10 @@ function finalSkeleton(st) {
         if (it.reason) s += `  - 사유: ${it.reason}\n`;
       }
       s += notesLines(it, "  - ").map((x) => `${x}\n`).join("");
+      if (r) {
+        if (it.status === "user_decided" && userReason(it)) s += `  - ${userReason(it)}\n`;
+        s += it.grounds.length ? "  - 근거 목록\n" + groundLines(it, "    ").map((x) => `${x}\n`).join("") : "  - 기록된 근거 없음\n";
+      }
     }
   }
   return s;
@@ -2268,8 +2340,8 @@ function finalSkeleton(st) {
 function cmdFinalDraft(a) {
   const [d, st] = openJudge(a);
   const p = path.join(d, "final_draft.md");
-  writeText(p, finalSkeleton(st));
-  print(`최종안 뼈대: ${posix(p)}\n결론 절과 문장 연결을 채운 뒤 final로 등록하세요.`);
+  writeText(p, finalMaterial(st));
+  print(`최종 리포트 재료: ${posix(p)}\n이 재료로 리포트를 써서 final로 등록하세요.`);
 }
 
 function cmdFinalFix(a) {
@@ -2279,8 +2351,7 @@ function cmdFinalFix(a) {
   const asm = Object.entries(f.reviews).flatMap(([w, r]) =>
     r.points.filter((p) => p.type === "assembly").map((p) => `${NAMES[w]}: ${p.item || "-"}`));
   if (asm.length) die(`조립 지적(${asm.join(", ")})이 있어 final-fix를 쓸 수 없습니다. 고친 최종안을 final로 다시 등록해 재검토하세요`);
-  const text = readText(a.file).trim();
-  if (!text) die("최종안 파일이 비어 있습니다");
+  const text = readReport(st, a.file);
   f.version += 1;
   f.draft = text;
   commit(d, st, `\n## 최종안 v${f.version} (표현 지적 반영, 재검토 없음)\n\n${text}`);
@@ -2596,6 +2667,7 @@ const ID = { name: "id" };
 const ITEM = { name: "item" };
 const WHO_ARG = { name: "who", choices: WHO };
 const FILE_OPT = (help) => ({ file: { required: true, help } });
+const REASON_OPT = { help: "사용자가 말한 판정 이유 (최종 리포트의 근거로 남긴다)" };
 const COMMANDS = {
   start: {
     help: "토의를 만들고 R1을 실행", fn: cmdStart, args: [],
@@ -2610,8 +2682,8 @@ const COMMANDS = {
   show: { help: "현재 상태 출력", fn: cmdShow, args: [ID] },
   // 수동 모드 전용 명령 (docs/manual-mode-flow.md "하위 명령")
   edit: { help: "쟁점표 작성·수정 (진행자)", fn: cmdEdit, args: [ID], opts: FILE_OPT("쟁점표 초안 또는 op 목록 JSON") },
-  judge: { help: "쟁점 판정", fn: cmdJudge, args: [ID, ITEM, { ...WHO_ARG, optional: true }], opts: { text: { help: "사용자 결론" } } },
-  "judge-all": { help: "미해결 쟁점 전체를 한쪽으로 판정", fn: cmdJudgeAll, args: [ID, WHO_ARG] },
+  judge: { help: "쟁점 판정", fn: cmdJudge, args: [ID, ITEM, { ...WHO_ARG, optional: true }], opts: { text: { help: "사용자 결론" }, reason: REASON_OPT } },
+  "judge-all": { help: "미해결 쟁점 전체를 한쪽으로 판정", fn: cmdJudgeAll, args: [ID, WHO_ARG], opts: { reason: REASON_OPT } },
   note: { help: "다음 라운드에 붙일 사용자 의견", fn: cmdNote, args: [ID, { name: "target", help: "항목 ID 또는 all" }, { name: "text" }] },
   req: { help: "요구사항 추가", fn: cmdReq, args: [ID, { name: "text" }] },
   defer: { help: "쟁점 보류", fn: cmdDefer, args: [ID, ITEM] },
@@ -2619,7 +2691,7 @@ const COMMANDS = {
   "pick-wording": { help: "표현 충돌 해결", fn: cmdPickWording, args: [ID, ITEM, WHO_ARG] },
   proposal: { help: "새 쟁점 제안 승인·거절", fn: cmdProposal, args: [ID, { name: "nid" }, { name: "decision", choices: ["accept", "reject"] }] },
   reopen: { help: "닫히거나 멈춘 쟁점(합의·판정·교착 후보·보류 등)을 다시 공방으로", fn: cmdReopen, args: [ID, ITEM] },
-  "final-draft": { help: "최종안 뼈대 만들기 (항목 상태별, 출처 ID 포함)", fn: cmdFinalDraft, args: [ID] },
+  "final-draft": { help: "최종 리포트 재료 만들기 (항목 상태별 결론과 근거 목록)", fn: cmdFinalDraft, args: [ID] },
   final: { help: "최종안 등록 후 두 AI 검토", fn: cmdFinal, args: [ID], opts: FILE_OPT("최종안 Markdown 파일") },
   "final-fix": { help: "최종안 표현 지적 반영 (재검토 없음)", fn: cmdFinalFix, args: [ID], opts: FILE_OPT("최종안 Markdown 파일") },
   confirm: { help: "최종 확정", fn: cmdConfirm, args: [ID] },
